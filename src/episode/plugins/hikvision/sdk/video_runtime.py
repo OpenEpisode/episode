@@ -92,6 +92,8 @@ class HikvisionSDKVideoWorker:
         return self._status
 
     async def start(self) -> bool:
+        if self._stopping:
+            return False
         if self._process is not None:
             return self._status.state == PluginInstanceState.RUNNING
         if self._phase == "idle" and self._status.state == PluginInstanceState.RUNNING:
@@ -101,9 +103,13 @@ class HikvisionSDKVideoWorker:
             started = await self._launch_process()
             if started or self._process is not None:
                 await self._finish_process()
+            if self._stopping:
+                self._pending_discovery_streams = None
+                self._pending_device_info = None
+                return False
             if started and self._process is None and self._pending_discovery_streams is not None:
                 self._publish_discovery()
-                return True
+                return self._status.state == PluginInstanceState.RUNNING
             self._pending_discovery_streams = None
             self._pending_device_info = None
             return False
@@ -132,7 +138,7 @@ class HikvisionSDKVideoWorker:
 
     def _publish_discovery(self) -> None:
         streams = self._pending_discovery_streams
-        if streams is None:
+        if self._stopping or streams is None:
             return
         self._discovered_streams = self._register_sources(streams)
         self._last_verification = datetime.now(tz=timezone.utc)
@@ -156,6 +162,18 @@ class HikvisionSDKVideoWorker:
 
     async def stop(self, *, preserve_failure: bool = False) -> None:
         self._stopping = True
+        self._unregister_sources()
+        self._discovered_streams = ()
+        self._pending_discovery_streams = None
+        self._pending_device_info = None
+        self._resolve_startup(False)
+        self._status = replace(
+            self._status,
+            state=self._status.state if preserve_failure else PluginInstanceState.STOPPED,
+            connected_at=None,
+            summary=self._status.summary if preserve_failure else "HCNetSDK video worker stopped.",
+            details=self._status_details(active_connection=False, capture_active=False),
+        )
         self._enqueue_terminal(RuntimeError("HCNetSDK video worker stopped."))
         self._reject_future(
             self._preview_started,
@@ -164,8 +182,8 @@ class HikvisionSDKVideoWorker:
         try:
             await self._finish_process()
         finally:
-            if self._media_registry is not None:
-                self._media_registry.unregister(self._config.id, source="hikvision-sdk")
+            self._unregister_sources()
+            self._discovered_streams = ()
             if not preserve_failure:
                 self._status = replace(self._status, state=PluginInstanceState.STOPPED)
             self._resolve_startup(False)
@@ -406,18 +424,35 @@ class HikvisionSDKVideoWorker:
             return
         message_type = message["type"]
         if message_type == "ready":
+            if self._stopping:
+                self._resolve_startup(False)
+                return
             streams = self._valid_streams(message.get("streams"))
             if self._expected_stream is not None:
-                known_streams = {
-                    (item["stream_type"], item["codec"], item["variant"])
+                known = {
+                    (item["stream_type"], item["codec"], item["variant"]): item
                     for item in self._discovered_streams
                 }
                 streams = tuple(
                     item
                     for item in streams
-                    if (item["stream_type"], item["codec"], item["variant"]) in known_streams
+                    if (item["stream_type"], item["codec"], item["variant"]) in known
                 )
-                self._discovered_streams = self._register_sources(streams)
+                current = {
+                    (item["stream_type"], item["codec"], item["variant"]) for item in streams
+                }
+                for item in self._discovered_streams:
+                    key = (item["stream_type"], item["codec"], item["variant"])
+                    if key not in current:
+                        self._unregister_sources(str(item["variant"]))
+                changed = tuple(
+                    item
+                    for item in streams
+                    if known[(item["stream_type"], item["codec"], item["variant"])] != item
+                )
+                if changed:
+                    self._register_sources(changed, clear_existing=False)
+                self._discovered_streams = streams
                 self._last_verification = datetime.now(tz=timezone.utc)
                 self._status = replace(
                     self._status,
@@ -517,11 +552,14 @@ class HikvisionSDKVideoWorker:
         if self._video_queue is not None:
             await self._video_queue.put(payload)
 
-    def _register_sources(self, value: object) -> tuple[dict[str, object], ...]:
+    def _register_sources(
+        self, value: object, *, clear_existing: bool = True
+    ) -> tuple[dict[str, object], ...]:
         streams = self._valid_streams(value)
         if self._media_registry is None:
             return streams
-        self._media_registry.unregister(self._config.id, source="hikvision-sdk")
+        if clear_existing:
+            self._unregister_sources()
         for stream in streams:
             variant = str(stream["variant"])
             codec = str(stream["codec"])
@@ -538,7 +576,7 @@ class HikvisionSDKVideoWorker:
             self._media_registry.register(
                 CameraMedia(
                     device_id=self._config.id,
-                    source="hikvision-sdk",
+                    source=self._media_source(variant),
                     video_handler=self._handler_for(int(stream["stream_type"]), codec, variant),
                     codec_hint=codec,
                     video_source=VideoSourceDescriptor(
@@ -556,6 +594,20 @@ class HikvisionSDKVideoWorker:
                 )
             )
         return streams
+
+    def _unregister_sources(self, variant: str | None = None) -> None:
+        if self._media_registry is None:
+            return
+        variants = (variant,) if variant is not None else ("main", "sub")
+        for current in variants:
+            self._media_registry.unregister(
+                self._config.id,
+                source=self._media_source(current),
+            )
+
+    @staticmethod
+    def _media_source(variant: str) -> str:
+        return "hikvision-sdk" if variant == "main" else "hikvision-sdk-sub"
 
     @staticmethod
     def _valid_streams(value: object) -> tuple[dict[str, object], ...]:

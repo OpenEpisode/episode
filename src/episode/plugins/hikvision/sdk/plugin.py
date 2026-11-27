@@ -255,6 +255,8 @@ class HikvisionSDKPlugin:
         self._video_workers: list[HikvisionSDKVideoWorker] = []
         self._snapshot_media_devices: set[str] = set()
         self._invalid_instances: list[PluginInstanceStatus] = []
+        self._starting = False
+        self._startup_stopped = False
         self._status = PluginStatus(
             id=PLUGIN_ID,
             name=PLUGIN_NAME,
@@ -345,6 +347,14 @@ class HikvisionSDKPlugin:
         )
 
     async def start(self) -> None:
+        self._startup_stopped = False
+        self._starting = True
+        try:
+            await self._start()
+        finally:
+            self._starting = False
+
+    async def _start(self) -> None:
         self._status = inspect_sdk(self._path, self._host_machine)
         if self._status.state != PluginState.VALIDATING:
             return
@@ -357,6 +367,8 @@ class HikvisionSDKPlugin:
             environment={"LD_LIBRARY_PATH": os.pathsep.join(library_paths)},
             redact_paths=[self._path],
         )
+        if self._startup_stopped:
+            return
         version = result.payload.get("version") if result.payload else None
         if not (
             result.succeeded and isinstance(version, str) and _VERSION_PATTERN.fullmatch(version)
@@ -437,6 +449,8 @@ class HikvisionSDKPlugin:
             *(worker.start() for worker in all_workers),
             return_exceptions=True,
         )
+        if self._startup_stopped:
+            return
         for worker, result in zip(all_workers, results, strict=True):
             if isinstance(result, BaseException):
                 logger.error(
@@ -475,6 +489,17 @@ class HikvisionSDKPlugin:
         self._snapshot_media_devices.add(worker.device_id)
 
     async def stop(self) -> None:
+        if self._starting:
+            self._startup_stopped = True
+            self._status = PluginStatus(
+                id=PLUGIN_ID,
+                name=PLUGIN_NAME,
+                kind=PLUGIN_KIND,
+                state=PluginState.FAILED,
+                version=self._status.version,
+                architecture=self._status.architecture,
+                error="HCNetSDK plugin startup was stopped.",
+            )
         if self._media_registry is not None:
             for device_id in self._snapshot_media_devices:
                 try:
