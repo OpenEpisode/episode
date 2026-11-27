@@ -44,7 +44,7 @@ def default_video_worker_command(plugin_path: Path) -> Sequence[str]:
 
 
 class HikvisionSDKVideoWorker:
-    """Keeps one isolated HCNetSDK login per enabled camera and starts previews on demand."""
+    """Discovers camera capabilities once, then owns one child per capture."""
 
     def __init__(
         self,
@@ -69,6 +69,13 @@ class HikvisionSDKVideoWorker:
         self._video_queue: asyncio.Queue[bytes | Exception | None] | None = None
         self._capture_lock = asyncio.Lock()
         self._stopping = False
+        self._terminating = False
+        self._phase = "idle"
+        self._expected_stream: tuple[int, str, str] | None = None
+        self._discovered_streams: tuple[dict[str, object], ...] = ()
+        self._last_verification: datetime | None = None
+        self._last_capture_failure: str | None = None
+        self._last_discovery_failure: str | None = None
         self._status = PluginInstanceStatus(
             id=config.id,
             name=config.name,
@@ -82,16 +89,53 @@ class HikvisionSDKVideoWorker:
     async def start(self) -> bool:
         if self._process is not None:
             return self._status.state == PluginInstanceState.RUNNING
-
+        if self._phase == "idle" and self._status.state == PluginInstanceState.RUNNING:
+            return True
         self._stopping = False
+        try:
+            started = await self._launch_process()
+            if started or self._process is not None:
+                await self._finish_process()
+            return started
+        except asyncio.CancelledError:
+            await self._finish_process()
+            raise
+        except (BrokenPipeError, ConnectionResetError, ValueError):
+            self._set_failed("The HCNetSDK video worker exited during discovery.")
+        except TimeoutError:
+            self._set_failed("HCNetSDK video capability discovery timed out.")
+            await self._finish_process()
+        except RuntimeError as error:
+            self._set_failed(str(error))
+            await self._finish_process()
+        return False
+
+    async def stop(self, *, preserve_failure: bool = False) -> None:
+        self._stopping = True
+        self._enqueue_terminal(RuntimeError("HCNetSDK video worker stopped."))
+        self._reject_future(
+            self._preview_started,
+            RuntimeError("HCNetSDK video worker stopped before preview startup completed."),
+        )
+        await self._finish_process()
+        if self._media_registry is not None:
+            self._media_registry.unregister(self._config.id, source="hikvision-sdk")
+        if not preserve_failure:
+            self._status = replace(self._status, state=PluginInstanceState.STOPPED)
+        self._resolve_startup(False)
+
+    async def _launch_process(self) -> bool:
+        if self._process is not None:
+            raise RuntimeError("HCNetSDK video worker is already active.")
         loop = asyncio.get_running_loop()
         self._startup = loop.create_future()
+        self._terminating = False
+        self._phase = "capture" if self._expected_stream is not None else "discovery"
         environment = os.environ.copy()
         library_paths = [str(self._plugin_path), str(self._plugin_path / "HCNetSDKCom")]
         if environment.get("LD_LIBRARY_PATH"):
             library_paths.append(environment["LD_LIBRARY_PATH"])
         environment["LD_LIBRARY_PATH"] = os.pathsep.join(library_paths)
-
         try:
             self._process = await asyncio.create_subprocess_exec(
                 *self._command,
@@ -103,16 +147,17 @@ class HikvisionSDKVideoWorker:
             )
         except (OSError, ValueError):
             logger.exception("Could not start HCNetSDK video worker for device %s", self._config.id)
-            self._set_failed("The HCNetSDK video worker could not be started.")
+            error = "The HCNetSDK video worker could not be started."
+            if self._phase == "capture":
+                self._record_capture_failure(error)
+            else:
+                self._set_failed(error)
             return False
-
         self._reader_task = asyncio.create_task(
-            self._read_messages(),
-            name=f"hikvision-sdk-video-reader:{self._config.id}",
+            self._read_messages(), name=f"hikvision-sdk-video-reader:{self._config.id}"
         )
         self._wait_task = asyncio.create_task(
-            self._watch_exit(),
-            name=f"hikvision-sdk-video-wait:{self._config.id}",
+            self._watch_exit(), name=f"hikvision-sdk-video-wait:{self._config.id}"
         )
         config = json.dumps(
             {
@@ -126,24 +171,23 @@ class HikvisionSDKVideoWorker:
         try:
             assert self._process.stdin is not None
             self._process.stdin.write(config + b"\n")
-            await self._process.stdin.drain()
+            await asyncio.wait_for(self._process.stdin.drain(), timeout=self._startup_timeout)
             return await asyncio.wait_for(
-                asyncio.shield(self._startup),
-                timeout=self._startup_timeout,
+                asyncio.shield(self._startup), timeout=self._startup_timeout
             )
-        except (BrokenPipeError, ConnectionResetError):
-            self._set_failed("The HCNetSDK video worker exited during startup.")
-        except TimeoutError:
-            self._set_failed("HCNetSDK video connection startup timed out.")
-            await self.stop(preserve_failure=True)
-        return False
+        except (BrokenPipeError, ConnectionResetError, ValueError):
+            error = "The HCNetSDK video worker exited during startup."
+            if self._phase == "capture":
+                self._record_capture_failure(error)
+            else:
+                self._set_failed(error)
+            await self._finish_process()
+            return False
 
-    async def stop(self, *, preserve_failure: bool = False) -> None:
-        self._stopping = True
-        self._enqueue_terminal(RuntimeError("HCNetSDK video worker stopped."))
+    async def _finish_process(self) -> None:
         process = self._process
+        self._terminating = True
         if process is not None and process.returncode is None:
-            # EOF asks the child to stop previews, logout, and clean up the SDK.
             if process.stdin is not None:
                 process.stdin.close()
             try:
@@ -155,7 +199,6 @@ class HikvisionSDKVideoWorker:
                 except TimeoutError:
                     process.kill()
                     await process.wait()
-
         tasks = [
             task
             for task in (self._reader_task, self._wait_task)
@@ -166,15 +209,29 @@ class HikvisionSDKVideoWorker:
                 task.cancel()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
-
         self._process = None
         self._reader_task = None
         self._wait_task = None
         self._video_queue = None
-        if self._media_registry is not None:
-            self._media_registry.unregister(self._config.id, source="hikvision-sdk")
-        if not preserve_failure:
-            self._status = replace(self._status, state=PluginInstanceState.STOPPED)
+        self._preview_started = None
+        self._preview_stopped = None
+        if self._phase == "capture" and self._status.state == PluginInstanceState.RUNNING:
+            self._status = replace(
+                self._status,
+                connected_at=None,
+                summary=(
+                    "Available on demand; the last capture failed."
+                    if self._last_capture_failure
+                    else (
+                        f"Available on demand; {len(self._discovered_streams)} selectable "
+                        "stream(s) · idle"
+                    )
+                ),
+                details=self._status_details(active_connection=False, capture_active=False),
+            )
+        self._phase = "idle"
+        self._expected_stream = None
+        self._terminating = False
         self._resolve_startup(False)
 
     async def _read_messages(self) -> None:
@@ -187,34 +244,71 @@ class HikvisionSDKVideoWorker:
                 try:
                     message = json.loads(line[len(MESSAGE_PREFIX) :])
                 except (json.JSONDecodeError, UnicodeDecodeError):
-                    self._set_failed("The HCNetSDK video worker returned invalid data.")
+                    error = "The HCNetSDK video worker returned invalid data."
+                    self._fail_worker(RuntimeError(error))
                     continue
                 await self._handle_message(message)
         except asyncio.CancelledError:
             raise
         except (ValueError, asyncio.LimitOverrunError):
             logger.exception("HCNetSDK video worker protocol failed for device %s", self._config.id)
-            self._set_failed("The HCNetSDK video worker returned an oversized message.")
+            error = "The HCNetSDK video worker returned an oversized message."
+            self._fail_worker(RuntimeError(error))
 
     async def _handle_message(self, message: object) -> None:
         if not isinstance(message, dict) or not isinstance(message.get("type"), str):
+            self._fail_worker(RuntimeError("The HCNetSDK video worker returned invalid data."))
             return
         message_type = message["type"]
         if message_type == "ready":
-            streams = self._register_sources(message.get("streams"))
-            summary = (
-                f"{len(streams)} selectable stream(s) discovered"
-                if streams
-                else "Connected, but no supported H.264/H.265 streams were discovered."
-            )
-            self._status = replace(
-                self._status,
-                state=PluginInstanceState.RUNNING,
-                connected_at=datetime.now(tz=timezone.utc),
-                error=None,
-                summary=summary,
-                device_info=self._device_info(message.get("device_info")),
-            )
+            streams = self._valid_streams(message.get("streams"))
+            if self._expected_stream is not None:
+                expected_type, expected_codec, expected_variant = self._expected_stream
+                selected = next(
+                    (
+                        stream
+                        for stream in streams
+                        if stream["stream_type"] == expected_type
+                        and stream["codec"] == expected_codec
+                        and stream["variant"] == expected_variant
+                    ),
+                    None,
+                )
+                if selected is None:
+                    self._reject_startup(
+                        RuntimeError(
+                            "HCNetSDK stream capabilities changed; the selected source "
+                            "is unavailable."
+                        )
+                    )
+                    return
+                self._last_verification = datetime.now(tz=timezone.utc)
+                self._status = replace(
+                    self._status,
+                    connected_at=datetime.now(tz=timezone.utc),
+                    summary=(f"Connected for on-demand {expected_variant.title()} stream capture."),
+                    details=self._status_details(active_connection=True, capture_active=True),
+                    error=None,
+                )
+            else:
+                streams = self._register_sources(streams)
+                self._discovered_streams = streams
+                self._last_verification = datetime.now(tz=timezone.utc)
+                self._last_discovery_failure = None
+                summary = (
+                    f"Available on demand; {len(streams)} selectable stream(s) discovered"
+                    if streams
+                    else "Available on demand; no supported H.264/H.265 streams were discovered."
+                )
+                self._status = replace(
+                    self._status,
+                    state=PluginInstanceState.RUNNING,
+                    connected_at=None,
+                    error=None,
+                    summary=summary,
+                    device_info=self._device_info(message.get("device_info")),
+                    details=self._status_details(active_connection=False, capture_active=False),
+                )
             self._resolve_startup(True)
             return
         if message_type == "video":
@@ -240,44 +334,44 @@ class HikvisionSDKVideoWorker:
                 else "HCNetSDK video worker failed."
             )
             if stage in {"initialize", "login", "configuration"} or self._startup_pending():
-                self._set_failed(error)
+                self._reject_startup(RuntimeError(error))
                 return
             if stage in {"preview", "preview_callback"}:
+                self._record_capture_failure(error)
                 self._reject_future(self._preview_started, RuntimeError(error))
                 return
+            self._record_capture_failure(error)
             self._enqueue_terminal(RuntimeError(error))
+            return
+        if self._startup_pending():
+            self._fail_worker(RuntimeError("The HCNetSDK video worker returned invalid data."))
 
     async def _handle_video_packet(self, message: dict) -> None:
         declared_length = message.get("length")
         encoded = message.get("payload")
         if not isinstance(declared_length, int) or not isinstance(encoded, str):
-            self._enqueue_terminal(RuntimeError("HCNetSDK returned invalid video data."))
+            error = RuntimeError("HCNetSDK returned invalid video data.")
+            self._fail_worker(error)
             return
         if declared_length <= 0 or declared_length > MAX_VIDEO_PACKET_BYTES:
-            self._enqueue_terminal(RuntimeError("HCNetSDK video packet exceeded its limit."))
+            error = RuntimeError("HCNetSDK video packet exceeded its limit.")
+            self._fail_worker(error)
             return
         try:
             payload = base64.b64decode(encoded, validate=True)
         except (binascii.Error, ValueError):
-            self._enqueue_terminal(RuntimeError("HCNetSDK returned invalid video data."))
+            error = RuntimeError("HCNetSDK returned invalid video data.")
+            self._fail_worker(error)
             return
         if len(payload) != declared_length:
-            self._enqueue_terminal(RuntimeError("HCNetSDK video packet length did not match."))
+            error = RuntimeError("HCNetSDK video packet length did not match.")
+            self._fail_worker(error)
             return
         if self._video_queue is not None:
             await self._video_queue.put(payload)
 
     def _register_sources(self, value: object) -> tuple[dict[str, object], ...]:
-        if not isinstance(value, list):
-            return ()
-        streams = tuple(
-            stream
-            for stream in value
-            if isinstance(stream, dict)
-            and stream.get("variant") in {"main", "sub"}
-            and stream.get("stream_type") in {0, 1}
-            and stream.get("codec") in {"h264", "hevc"}
-        )
+        streams = self._valid_streams(value)
         if self._media_registry is None:
             return streams
         self._media_registry.unregister(self._config.id, source="hikvision-sdk")
@@ -298,7 +392,7 @@ class HikvisionSDKVideoWorker:
                 CameraMedia(
                     device_id=self._config.id,
                     source="hikvision-sdk",
-                    video_handler=self._handler_for(int(stream["stream_type"])),
+                    video_handler=self._handler_for(int(stream["stream_type"]), codec, variant),
                     codec_hint=codec,
                     video_source=VideoSourceDescriptor(
                         id=f"hikvision-sdk:{variant}",
@@ -316,12 +410,38 @@ class HikvisionSDKVideoWorker:
             )
         return streams
 
-    def _handler_for(self, stream_type: int):
+    @staticmethod
+    def _valid_streams(value: object) -> tuple[dict[str, object], ...]:
+        if not isinstance(value, (list, tuple)):
+            return ()
+        return tuple(
+            stream
+            for stream in value
+            if isinstance(stream, dict)
+            and stream.get("variant") in {"main", "sub"}
+            and stream.get("stream_type") in {0, 1}
+            and stream.get("codec") in {"h264", "hevc"}
+        )
+
+    def _handler_for(self, stream_type: int, codec: str | None = None, variant: str | None = None):
+        if codec is None:
+            discovered = next(
+                (
+                    stream
+                    for stream in self._discovered_streams
+                    if stream["stream_type"] == stream_type
+                ),
+                {},
+            )
+            codec = str(discovered.get("codec") or "")
+            variant = str(discovered.get("variant") or ("main" if stream_type == 0 else "sub"))
+        elif variant is None:
+            variant = "main" if stream_type == 0 else "sub"
+
         async def handle(push: Callable[[bytes], Awaitable[None]]) -> None:
             async with self._capture_lock:
-                process = self._process
-                if process is None or process.returncode is not None:
-                    raise RuntimeError("HCNetSDK video worker is unavailable.")
+                if self._stopping:
+                    raise RuntimeError("HCNetSDK video worker has stopped.")
                 queue: asyncio.Queue[bytes | Exception | None] = asyncio.Queue(
                     maxsize=VIDEO_QUEUE_PACKETS
                 )
@@ -329,7 +449,30 @@ class HikvisionSDKVideoWorker:
                 loop = asyncio.get_running_loop()
                 self._preview_started = loop.create_future()
                 self._preview_stopped = loop.create_future()
+                self._expected_stream = (stream_type, codec or "", variant or "")
+                self._phase = "capture"
+                self._last_capture_failure = None
+                self._status = replace(
+                    self._status,
+                    connected_at=None,
+                    error=None,
+                    summary=f"Starting on-demand {variant.title()} stream capture.",
+                    details=self._status_details(
+                        active_connection=False,
+                        capture_active=True,
+                    ),
+                )
                 try:
+                    try:
+                        if not await self._launch_process():
+                            raise RuntimeError(
+                                self._last_capture_failure
+                                or self._status.error
+                                or "HCNetSDK video worker is unavailable."
+                            )
+                    except Exception as error:
+                        self._record_capture_failure(str(error))
+                        raise
                     await self._send_command({"type": "start", "stream_type": stream_type})
                     await asyncio.wait_for(
                         asyncio.shield(self._preview_started),
@@ -342,9 +485,13 @@ class HikvisionSDKVideoWorker:
                         if isinstance(chunk, Exception):
                             raise chunk
                         await push(chunk)
+                except Exception as error:
+                    self._record_capture_failure(str(error))
+                    raise
                 finally:
                     self._video_queue = None
                     await self._stop_preview()
+                    await self._finish_process()
 
         return handle
 
@@ -368,8 +515,17 @@ class HikvisionSDKVideoWorker:
     async def _stop_preview(self) -> None:
         if self._stopping:
             return
+        self._terminating = True
         process = self._process
-        if process is None or process.returncode is not None:
+        preview_started = self._preview_started
+        if (
+            process is None
+            or process.returncode is not None
+            or preview_started is None
+            or not preview_started.done()
+            or preview_started.cancelled()
+            or preview_started.exception() is not None
+        ):
             return
         try:
             await self._send_command({"type": "stop"})
@@ -378,9 +534,9 @@ class HikvisionSDKVideoWorker:
                     asyncio.shield(self._preview_stopped),
                     timeout=VIDEO_STOP_TIMEOUT_SECONDS,
                 )
-        except (BrokenPipeError, ConnectionResetError, TimeoutError, RuntimeError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError, RuntimeError, ValueError):
             # A stuck native callback must not survive the capture that owns it.
-            await self.stop(preserve_failure=True)
+            self._record_capture_failure("HCNetSDK preview teardown failed.")
 
     async def _send_command(self, command: dict[str, object]) -> None:
         process = self._process
@@ -409,21 +565,79 @@ class HikvisionSDKVideoWorker:
     async def _watch_exit(self) -> None:
         assert self._process is not None
         return_code = await self._process.wait()
-        if self._stopping:
+        if self._stopping or self._terminating:
             return
-        if self._media_registry is not None:
-            self._media_registry.unregister(self._config.id, source="hikvision-sdk")
-        if self._status.state != PluginInstanceState.FAILED:
-            self._set_failed(f"The HCNetSDK video worker exited unexpectedly (code {return_code}).")
-        self._enqueue_terminal(RuntimeError("HCNetSDK video worker exited."))
+        error = f"The HCNetSDK video worker exited unexpectedly (code {return_code})."
+        if self._phase == "discovery":
+            self._set_failed(error)
+        else:
+            self._fail_worker(RuntimeError(error))
+            self._resolve_future(self._preview_started)
+
+    def _fail_worker(self, error: Exception) -> None:
+        if self._phase == "capture":
+            if self._startup_pending():
+                self._reject_startup(error)
+            else:
+                self._record_capture_failure(str(error))
+                self._enqueue_terminal(error)
+        else:
+            self._set_failed(str(error))
 
     def _set_failed(self, error: str) -> None:
+        self._last_discovery_failure = error
         self._status = replace(
             self._status,
             state=PluginInstanceState.FAILED,
             error=error,
+            summary="HCNetSDK camera capability discovery failed.",
+            details=self._status_details(active_connection=False, capture_active=False),
         )
         self._resolve_startup(False)
+
+    def _record_capture_failure(self, error: str) -> None:
+        if self._stopping:
+            return
+        connected = bool(
+            self._process is not None
+            and self._process.returncode is None
+            and self._status.connected_at is not None
+        )
+        self._last_capture_failure = error
+        self._status = replace(
+            self._status,
+            state=PluginInstanceState.RUNNING,
+            connected_at=(self._status.connected_at if connected else None),
+            error=None,
+            summary="Available on demand; the last capture failed.",
+            details=self._status_details(
+                active_connection=connected,
+                capture_active=connected,
+            ),
+        )
+
+    def _status_details(
+        self, *, active_connection: bool, capture_active: bool
+    ) -> dict[str, object]:
+        unavailable = [
+            f"hikvision-sdk:{stream}"
+            for stream in ("main", "sub")
+            if not any(item.get("variant") == stream for item in self._discovered_streams)
+        ]
+        return {
+            "availability": "available_on_demand"
+            if self._last_discovery_failure is None
+            else "discovery_failed",
+            "active_connection": active_connection,
+            "capture_active": capture_active,
+            "last_verification": self._last_verification,
+            "available_sources": [
+                f"hikvision-sdk:{item['variant']}" for item in self._discovered_streams
+            ],
+            "last_discovery_failure": self._last_discovery_failure,
+            "last_capture_failure": self._last_capture_failure,
+            "unavailable_sources": unavailable,
+        }
 
     def _startup_pending(self) -> bool:
         return self._startup is not None and not self._startup.done()
@@ -441,3 +655,7 @@ class HikvisionSDKVideoWorker:
     def _resolve_startup(self, result: bool) -> None:
         if self._startup is not None and not self._startup.done():
             self._startup.set_result(result)
+
+    def _reject_startup(self, error: Exception) -> None:
+        if self._startup is not None and not self._startup.done():
+            self._startup.set_exception(error)

@@ -5,9 +5,13 @@ import base64
 import ctypes
 import json
 import sys
+from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
+from episode.plugins.hikvision.sdk import video_runtime
+from episode.plugins.hikvision.sdk import video_worker as video_worker_module
 from episode.plugins.hikvision.sdk.runtime import SDKDeviceConfig
 from episode.plugins.hikvision.sdk.video_runtime import HikvisionSDKVideoWorker
 from episode.plugins.hikvision.sdk.video_worker import (
@@ -104,6 +108,40 @@ def _worker_command(stream_bytes: bytes) -> list[str]:
     return [sys.executable, "-c", script]
 
 
+def _simple_worker_command(*body: str) -> list[str]:
+    """Build a worker child that consumes the JSON config before running ``body``."""
+    script = "\n".join(("import json, sys, time", "config_line = sys.stdin.readline()", *body))
+    return [sys.executable, "-c", script]
+
+
+def _ready_line(streams: list[dict[str, object]] | None = None) -> str:
+    if streams is None:
+        streams = [
+            {
+                "variant": "main",
+                "stream_type": 0,
+                "codec": "h264",
+                "width": 2560,
+                "height": 1440,
+                "frame_rate": 25,
+            }
+        ]
+    return MESSAGE_PREFIX + json.dumps({"type": "ready", "streams": streams}, separators=(",", ":"))
+
+
+def _message_source(message: dict[str, object]) -> str:
+    payload = MESSAGE_PREFIX + json.dumps(message, separators=(",", ":"))
+    return f"print({payload!r}, flush=True)"
+
+
+async def _wait_for_process(worker: HikvisionSDKVideoWorker) -> asyncio.subprocess.Process:
+    for _ in range(100):
+        if worker._process is not None:
+            return worker._process
+        await asyncio.sleep(0.01)
+    raise AssertionError("HCNetSDK worker child did not start")
+
+
 @pytest.mark.asyncio
 async def test_camera_video_worker_registers_sources_and_feeds_recording(tmp_path):
     registry = FakeMediaRegistry()
@@ -118,6 +156,10 @@ async def test_camera_video_worker_registers_sources_and_feeds_recording(tmp_pat
     assert await worker.start()
     assert worker.status().state == PluginInstanceState.RUNNING
     assert worker.status().device_info.model == "DS-2CD2347G2"
+    assert worker.status().details["availability"] == "available_on_demand"
+    assert worker.status().details["active_connection"] is False
+    assert worker.status().details["capture_active"] is False
+    assert worker.status().details["last_verification"] is not None
     assert set(registry.sources) == {"hikvision-sdk:main", "hikvision-sdk:sub"}
     assert registry.sources["hikvision-sdk:main"].codec_hint == "h264"
     assert registry.sources["hikvision-sdk:sub"].codec_hint == "hevc"
@@ -133,10 +175,14 @@ async def test_camera_video_worker_registers_sources_and_feeds_recording(tmp_pat
 
     capture = asyncio.create_task(registry.sources["hikvision-sdk:main"].video_handler(push))
     await asyncio.wait_for(packet_pushed.wait(), timeout=2)
+    assert worker.status().details["active_connection"] is True
+    assert worker.status().details["capture_active"] is True
     capture.cancel()
     await asyncio.gather(capture, return_exceptions=True)
 
     assert pushed == [packet]
+    assert worker.status().details["active_connection"] is False
+    assert worker.status().details["capture_active"] is False
     await worker.stop()
     assert worker.status().state == PluginInstanceState.STOPPED
     assert registry.sources == {}
@@ -165,10 +211,11 @@ async def test_stopping_video_worker_releases_active_recorder_handler(tmp_path):
 
     result = await asyncio.wait_for(asyncio.gather(handler, return_exceptions=True), timeout=2)
     assert isinstance(result[0], RuntimeError)
+    assert worker._process is None
 
 
 @pytest.mark.asyncio
-async def test_crashed_video_worker_removes_unavailable_sources(tmp_path):
+async def test_crashed_video_worker_keeps_discovered_sources_available(tmp_path):
     registry = FakeMediaRegistry()
     worker = HikvisionSDKVideoWorker(
         tmp_path,
@@ -179,12 +226,441 @@ async def test_crashed_video_worker_removes_unavailable_sources(tmp_path):
     assert await worker.start()
     assert registry.sources
 
+    handler = asyncio.create_task(worker._handler_for(0)(lambda _chunk: asyncio.sleep(0)))
+    await asyncio.sleep(0.1)
+    assert worker._process is not None
     worker._process.kill()
-    await asyncio.wait_for(worker._wait_task, timeout=2)
+    result = await asyncio.wait_for(asyncio.gather(handler, return_exceptions=True), timeout=2)
 
-    assert registry.sources == {}
+    assert isinstance(result[0], RuntimeError)
+    assert set(registry.sources) == {"hikvision-sdk:main", "hikvision-sdk:sub"}
+    assert worker.status().state == PluginInstanceState.RUNNING
+    assert worker.status().details["last_capture_failure"]
+    await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_discovery_exits_and_repeated_captures_use_fresh_children(tmp_path):
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        registry,
+        command=_worker_command(b"\x00\x00\x00\x01\x65sample-h264-access-unit"),
+    )
+    assert await worker.start()
+    assert worker._process is None
+    assert registry.sources
+
+    pids = []
+    for _ in range(2):
+        pushed = asyncio.Event()
+
+        async def push(_chunk):
+            pushed.set()
+
+        capture = asyncio.create_task(registry.sources["hikvision-sdk:main"].video_handler(push))
+        await asyncio.wait_for(pushed.wait(), timeout=2)
+        assert worker._process is not None
+        pids.append(worker._process.pid)
+        capture.cancel()
+        await asyncio.gather(capture, return_exceptions=True)
+        assert worker._process is None
+        assert registry.sources
+
+    assert pids[0] != pids[1]
+    await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_repeated_start_does_not_repeat_discovery(tmp_path):
+    marker = tmp_path / "discoveries"
+    stream = {
+        "variant": "main",
+        "stream_type": 0,
+        "codec": "h264",
+        "width": 1920,
+        "height": 1080,
+        "frame_rate": 25,
+    }
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        registry,
+        command=_changing_worker_command(marker, stream, stream, b"packet"),
+    )
+
+    assert await worker.start()
+    assert marker.read_text() == "1"
+    assert await worker.start()
+    assert marker.read_text() == "1"
+    assert worker._process is None
+    await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_capture_rejects_changed_stream_before_preview(tmp_path):
+    marker = tmp_path / "starts"
+    packet = b"\x00\x00\x00\x01\x65packet"
+    first = {
+        "variant": "main",
+        "stream_type": 0,
+        "codec": "h264",
+        "width": 2560,
+        "height": 1440,
+        "frame_rate": 25,
+    }
+    changed = {**first, "codec": "hevc"}
+    command = _changing_worker_command(marker, first, changed, packet)
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(tmp_path, _config(), registry, command=command)
+    assert await worker.start()
+
+    capture = registry.sources["hikvision-sdk:main"].video_handler
+    with pytest.raises(RuntimeError, match="selected source is unavailable"):
+        await capture(lambda _chunk: asyncio.sleep(0))
+    assert worker._process is None
+    assert registry.sources
+    assert worker.status().state == PluginInstanceState.RUNNING
+    assert worker.status().details["last_capture_failure"]
+    await worker.stop()
+
+
+def _changing_worker_command(
+    marker: Path, first: dict[str, object], changed: dict[str, object], packet: bytes
+) -> list[str]:
+    encoded = base64.b64encode(packet).decode()
+    script = "\n".join(
+        (
+            "import base64, json, pathlib, sys",
+            f"marker = pathlib.Path({str(marker)!r})",
+            "count = int(marker.read_text()) if marker.exists() else 0",
+            "marker.write_text(str(count + 1))",
+            "sys.stdin.readline()",
+            f"stream = {first!r} if count == 0 else {changed!r}",
+            "ready = {'type': 'ready', 'streams': [stream]}",
+            f"packet = {{'type': 'video', 'length': {len(packet)}, 'payload': {encoded!r}}}",
+            f"print({MESSAGE_PREFIX!r} + json.dumps(ready, separators=(',', ':')), flush=True)",
+            "for line in sys.stdin:",
+            "    command = json.loads(line)",
+            "    if command.get('type') == 'start':",
+            f"        {_message_source({'type': 'preview_started'})}",
+            f"        print({MESSAGE_PREFIX!r} + json.dumps(packet, separators=(',', ':')), "
+            "flush=True)",
+            "    elif command.get('type') == 'stop':",
+            f"        {_message_source({'type': 'preview_stopped'})}",
+            "        break",
+        )
+    )
+    return [sys.executable, "-c", script]
+
+
+@pytest.mark.asyncio
+async def test_login_failure_is_bounded_and_reaps_discovery_child(tmp_path):
+    error = MESSAGE_PREFIX + json.dumps(
+        {"type": "error", "stage": "login", "code": 7}, separators=(",", ":")
+    )
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        FakeMediaRegistry(),
+        command=_simple_worker_command(f"print({error!r}, flush=True)"),
+    )
+
+    assert await asyncio.wait_for(worker.start(), timeout=2) is False
+    assert worker._process is None
     assert worker.status().state == PluginInstanceState.FAILED
-    await worker.stop(preserve_failure=True)
+    assert "7" in (worker.status().error or "")
+    assert "camera-password" not in repr(worker.status())
+
+
+@pytest.mark.asyncio
+async def test_capture_login_failure_does_not_report_active_connection(tmp_path):
+    marker = tmp_path / "worker-count"
+    command = _capture_login_failure_command(marker)
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(tmp_path, _config(), registry, command=command)
+    assert await worker.start()
+
+    with pytest.raises(RuntimeError, match="login failed"):
+        await registry.sources["hikvision-sdk:main"].video_handler(lambda _: None)
+
+    assert worker._process is None
+    assert registry.sources
+    assert worker.status().details["active_connection"] is False
+    assert worker.status().details["capture_active"] is False
+    assert worker.status().details["last_capture_failure"]
+    await worker.stop()
+
+
+def _capture_login_failure_command(marker: Path) -> list[str]:
+    error = MESSAGE_PREFIX + json.dumps(
+        {"type": "error", "stage": "login", "code": 7}, separators=(",", ":")
+    )
+    script = "\n".join(
+        (
+            "import pathlib, sys",
+            f"marker = pathlib.Path({str(marker)!r})",
+            "count = int(marker.read_text()) if marker.exists() else 0",
+            "marker.write_text(str(count + 1))",
+            "sys.stdin.readline()",
+            "if count == 0:",
+            f"    print({_ready_line()!r}, flush=True)",
+            "    for line in sys.stdin: pass",
+            "else:",
+            f"    print({error!r}, flush=True)",
+        )
+    )
+    return [sys.executable, "-c", script]
+
+
+@pytest.mark.asyncio
+async def test_malformed_discovery_reply_fails_and_reaps_child(tmp_path):
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        FakeMediaRegistry(),
+        command=_simple_worker_command(f"print({MESSAGE_PREFIX + '{malformed'!r}, flush=True)"),
+    )
+
+    assert await asyncio.wait_for(worker.start(), timeout=2) is False
+    assert worker._process is None
+    assert worker.status().state == PluginInstanceState.FAILED
+    assert "invalid data" in (worker.status().error or "")
+
+
+@pytest.mark.asyncio
+async def test_discovery_cancellation_reaps_child(tmp_path):
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        FakeMediaRegistry(),
+        command=_simple_worker_command("time.sleep(60)"),
+    )
+    startup = asyncio.create_task(worker.start())
+    await _wait_for_process(worker)
+    startup.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await startup
+    assert worker._process is None
+
+
+def _capture_waiting_command() -> list[str]:
+    return _simple_worker_command(
+        f"print({_ready_line()!r}, flush=True)",
+        "for line in sys.stdin:",
+        "    command = json.loads(line)",
+        "    if command.get('type') == 'start':",
+        f"        {_message_source({'type': 'preview_started'})}",
+        "    elif command.get('type') == 'stop':",
+        f"        {_message_source({'type': 'preview_stopped'})}",
+        "        break",
+    )
+
+
+@pytest.mark.asyncio
+async def test_capture_cancellation_reaps_child_and_keeps_sources(tmp_path):
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(
+        tmp_path, _config(), registry, command=_capture_waiting_command()
+    )
+    assert await worker.start()
+    handler = asyncio.create_task(
+        registry.sources["hikvision-sdk:main"].video_handler(lambda _: None)
+    )
+    await _wait_for_process(worker)
+    handler.cancel()
+    result = await asyncio.wait_for(asyncio.gather(handler, return_exceptions=True), timeout=2)
+    assert isinstance(result[0], asyncio.CancelledError)
+    assert worker._process is None
+    assert registry.sources
+    await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_shutdown_reaps_active_capture_and_unregisters_sources(tmp_path):
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(
+        tmp_path, _config(), registry, command=_capture_waiting_command()
+    )
+    assert await worker.start()
+    handler = asyncio.create_task(
+        registry.sources["hikvision-sdk:main"].video_handler(lambda _: None)
+    )
+    await _wait_for_process(worker)
+    await worker.stop()
+    result = await asyncio.wait_for(asyncio.gather(handler, return_exceptions=True), timeout=2)
+    assert isinstance(result[0], (RuntimeError, ConnectionResetError))
+    assert worker._process is None
+    assert registry.sources == {}
+
+
+@pytest.mark.asyncio
+async def test_shutdown_wakes_capture_waiting_for_preview_start(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_runtime, "VIDEO_STOP_TIMEOUT_SECONDS", 0.05)
+    marker = tmp_path / "preview-requested"
+    command = _simple_worker_command(
+        f"print({_ready_line()!r}, flush=True)",
+        "for line in sys.stdin:",
+        "    command = json.loads(line)",
+        "    if command.get('type') == 'start':",
+        f"        open({str(marker)!r}, 'w').close()",
+        "        time.sleep(60)",
+    )
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(tmp_path, _config(), registry, command=command)
+    assert await worker.start()
+    handler = asyncio.create_task(
+        registry.sources["hikvision-sdk:main"].video_handler(lambda _: None)
+    )
+    for _ in range(100):
+        if marker.exists():
+            break
+        await asyncio.sleep(0.01)
+    assert marker.exists()
+
+    await worker.stop()
+    result = await asyncio.wait_for(asyncio.gather(handler, return_exceptions=True), timeout=2)
+    assert isinstance(result[0], RuntimeError)
+    assert worker._process is None
+    assert worker.status().state == PluginInstanceState.STOPPED
+
+
+@pytest.mark.asyncio
+async def test_stale_source_handler_cannot_start_after_shutdown(tmp_path):
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(
+        tmp_path, _config(), registry, command=_capture_waiting_command()
+    )
+    assert await worker.start()
+    stale_handler = registry.sources["hikvision-sdk:main"].video_handler
+    await worker.stop()
+
+    with pytest.raises(RuntimeError, match="has stopped"):
+        await stale_handler(lambda _: None)
+    assert worker._process is None
+
+
+@pytest.mark.asyncio
+async def test_missing_preview_start_times_out_and_reaps_capture_child(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_runtime, "VIDEO_START_TIMEOUT_SECONDS", 0.05)
+    command = _simple_worker_command(
+        f"print({_ready_line()!r}, flush=True)",
+        "for line in sys.stdin:",
+        "    command = json.loads(line)",
+        "    if command.get('type') == 'stop':",
+        f"        {_message_source({'type': 'preview_stopped'})}",
+        "        break",
+    )
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(tmp_path, _config(), registry, command=command)
+    assert await worker.start()
+    with pytest.raises(TimeoutError):
+        await registry.sources["hikvision-sdk:main"].video_handler(lambda _: None)
+    assert worker._process is None
+    assert registry.sources
+    await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_stalled_config_pipe_times_out_and_reaps_child(tmp_path, monkeypatch):
+    monkeypatch.setattr(video_runtime, "VIDEO_STOP_TIMEOUT_SECONDS", 0.05)
+    command = _simple_worker_command("time.sleep(60)")
+    config = replace(_config(), username="u" * 2_000_000, password="p" * 2_000_000)
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        config,
+        FakeMediaRegistry(),
+        command=command,
+        startup_timeout=0.05,
+    )
+
+    assert await asyncio.wait_for(worker.start(), timeout=2) is False
+    assert worker._process is None
+    assert worker.status().state == PluginInstanceState.FAILED
+    assert "timed out" in (worker.status().error or "")
+
+
+@pytest.mark.asyncio
+async def test_broken_discovery_pipe_fails_and_reaps_child(tmp_path):
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        FakeMediaRegistry(),
+        command=_simple_worker_command("raise SystemExit(1)"),
+        startup_timeout=0.5,
+    )
+
+    assert await asyncio.wait_for(worker.start(), timeout=2) is False
+    assert worker._process is None
+    assert worker.status().state == PluginInstanceState.FAILED
+
+
+@pytest.mark.asyncio
+async def test_capture_child_exit_before_preview_wakes_handler(tmp_path):
+    command = _simple_worker_command(
+        f"print({_ready_line()!r}, flush=True)",
+        "for line in sys.stdin:",
+        "    if json.loads(line).get('type') == 'start':",
+        "        raise SystemExit(3)",
+    )
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(tmp_path, _config(), registry, command=command)
+    assert await worker.start()
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(
+            registry.sources["hikvision-sdk:main"].video_handler(lambda _: None), timeout=2
+        )
+    assert worker._process is None
+    assert registry.sources
+    await worker.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "malformed_message", [MESSAGE_PREFIX + "{malformed", MESSAGE_PREFIX + "{}"]
+)
+async def test_malformed_capture_message_stops_recorder_handler(tmp_path, malformed_message):
+    command = _simple_worker_command(
+        f"print({_ready_line()!r}, flush=True)",
+        "for line in sys.stdin:",
+        "    command = json.loads(line)",
+        "    if command.get('type') == 'start':",
+        f"        {_message_source({'type': 'preview_started'})}",
+        f"        print({malformed_message!r}, flush=True)",
+        "    elif command.get('type') == 'stop':",
+        f"        {_message_source({'type': 'preview_stopped'})}",
+        "        break",
+    )
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(tmp_path, _config(), registry, command=command)
+    assert await worker.start()
+
+    with pytest.raises(RuntimeError, match="invalid data"):
+        await asyncio.wait_for(
+            registry.sources["hikvision-sdk:main"].video_handler(lambda _: None), timeout=2
+        )
+    assert worker._process is None
+    assert registry.sources
+    assert worker.status().details["last_capture_failure"]
+    await worker.stop()
+
+
+@pytest.mark.asyncio
+async def test_large_config_line_is_fully_written_before_discovery(tmp_path):
+    command = _simple_worker_command(
+        "if len(config_line) < 50000: raise SystemExit(4)",
+        f"print({_ready_line()!r}, flush=True)",
+    )
+    config = replace(_config(), username="u" * 30000, password="p" * 30000)
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(tmp_path, config, registry, command=command)
+
+    assert await worker.start()
+    assert worker._process is None
+    assert registry.sources
+    await worker.stop()
 
 
 def test_stream_capabilities_read_current_encoder_settings():
@@ -256,3 +732,19 @@ def test_stream_capabilities_reject_incomplete_sdk_response():
             return True
 
     assert stream_capabilities(FakeSDK(), 42, 1) == []
+
+
+def test_video_worker_protocol_writer_completes_short_writes(monkeypatch):
+    output = bytearray()
+
+    def short_write(_fd, payload):
+        written = min(7, len(payload))
+        output.extend(payload[:written])
+        return written
+
+    monkeypatch.setattr(video_worker_module.os, "write", short_write)
+    message = {"type": "ready", "streams": []}
+    video_worker_module._write_message(message)
+
+    expected = (MESSAGE_PREFIX + json.dumps(message, separators=(",", ":")) + "\n").encode()
+    assert output == expected

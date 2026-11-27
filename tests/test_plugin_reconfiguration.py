@@ -7,6 +7,7 @@ import pytest
 
 from episode.plugins.manager import PluginManager
 from episode.plugins.models import PluginContext, PluginRegistration, PluginState, PluginStatus
+from episode.plugins.registry import builtin_plugin_registry
 
 
 class _Plugin:
@@ -278,6 +279,66 @@ async def test_selected_inventory_excludes_devices_needing_setup(tmp_path):
     )
 
     assert events == ["start:camera", "stop:camera", "start:camera"]
+    await manager.stop()
+
+
+@pytest.mark.asyncio
+async def test_sdk_camera_configuration_change_restarts_plugin_discovery(tmp_path):
+    events = []
+    registration = builtin_plugin_registry().registration("hikvision-sdk")
+    assert registration is not None
+
+    class ConfigPlugin:
+        def __init__(self, context):
+            device = context.configured_devices[0]
+            sdk_config = device["configs"]["hikvision_sdk"]
+            self.identity = (device["ip_address"], sdk_config["port"])
+            self.plugin_status = PluginStatus(
+                id=registration.id,
+                name=registration.name,
+                kind=registration.kind,
+                state=PluginState.READY,
+            )
+
+        def status(self):
+            return self.plugin_status
+
+        async def start(self):
+            events.append(("start", self.identity))
+
+        async def stop(self):
+            events.append(("stop", self.identity))
+
+    registration = replace(registration, factory=ConfigPlugin)
+    initial_device = {
+        "id": "front-camera",
+        "device_type": "camera",
+        "area_id": "front",
+        "ip_address": "192.0.2.10",
+        "username": "camera-user",
+        "password": "camera-password",
+        "enabled": True,
+        "configs": {"hikvision_sdk": {"port": 8000}},
+    }
+    manager = PluginManager([registration], _context(tmp_path, initial_device))
+    await manager.start()
+
+    changed_device = {
+        **initial_device,
+        "ip_address": "192.0.2.11",
+        "configs": {"hikvision_sdk": {"port": 9000}},
+    }
+    await manager.reconcile(
+        [registration],
+        _context(tmp_path, changed_device),
+        changed_device_id="front-camera",
+    )
+
+    assert events == [
+        ("start", ("192.0.2.10", 8000)),
+        ("stop", ("192.0.2.10", 8000)),
+        ("start", ("192.0.2.11", 9000)),
+    ]
     await manager.stop()
 
 

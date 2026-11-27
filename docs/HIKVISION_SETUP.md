@@ -159,10 +159,14 @@ vendor binaries to its container image.
 
 The selected Device role determines what the HCNetSDK connection does:
 
-- **Camera:** Episode logs in through one isolated worker and reads the current
-  main/sub encoding settings. Supported H.264/H.265 streams appear as recording
-  source choices. SDK video preview starts only while that Device is recorded.
-  Camera alarm callbacks are not subscribed to; use ONVIF or ISAPI for Events.
+- **Camera:** Episode uses a bounded, isolated worker at startup to read the
+  current main/sub encoding settings, register supported H.264/H.265 recording
+  sources, and then exit. Each recording starts a fresh isolated worker, verifies
+  the selected source, captures video, and stops the worker when capture ends.
+  The camera is available on demand while idle, with no resident HCNetSDK video
+  worker or login. First-frame latency includes starting the worker and logging
+  into the camera. Camera alarm callbacks are not subscribed to; use ONVIF or
+  ISAPI for Events.
 - **Doorbell:** Episode logs in through its existing isolated event worker and
   subscribes to alarm callbacks. On an active canonical `doorbell` Event, the
   core requests a still image through that worker's existing SDK login when
@@ -174,10 +178,13 @@ The selected Device role determines what the HCNetSDK connection does:
 The camera source list describes its current encoder configuration; it does
 not change the camera's settings or enumerate every mode it could support.
 Unknown resolutions or frame rates are left unspecified. Hikvision's private
-H.264 variant is not offered until its framing is verified. SDK video audio is
-not recorded. Enabling the camera integration keeps one SDK login active; its
-video preview is on-demand. This adds a camera connection, so enable it only
-where you want to use or test SDK video.
+H.264 variant is not offered until its framing is verified. The selected stream
+is checked again when recording starts; if its reported codec or identity has
+changed, capture fails visibly instead of sending incompatible bytes or silently
+switching a pinned source. SDK video audio is not recorded. Camera status
+distinguishes idle availability from an active connection and reports discovery
+or capture failures. The separate Doorbell worker stays logged in and subscribed
+to alarms continuously so its snapshot capability remains available.
 
 A native crash affects that Device's worker, not the Episode server or other
 Devices. Doorbell alarm callbacks are preserved as immutable raw deliveries.
