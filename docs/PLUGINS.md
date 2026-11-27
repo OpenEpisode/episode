@@ -158,10 +158,9 @@ Supported version-1 kinds are `device` and `ingress`. The entrypoint must be a
 relative `.py` file inside the plugin directory followed by a callable name. A
 larger plugin may use `package/__init__.py:create_plugin`; normal relative
 imports inside that package are supported. `configuration_schema` documents the
-settings contract for tooling and a future generated configuration UI. At
-present, the plugin remains responsible for validating its setting values. Plugin
-directories and entrypoints that resolve outside the mounted plugin root are
-rejected.
+settings contract for tooling. At present, the plugin remains responsible for
+validating its setting values. Plugin directories and entrypoints that resolve
+outside the mounted plugin root are rejected.
 
 Episode reads manifests at startup but imports code only for plugins explicitly
 enabled in `episode.json`. Unrelated files—including native SDK libraries—are

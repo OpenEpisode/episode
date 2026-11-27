@@ -93,5 +93,5 @@ survive because they identify which camera failed. Raw FFmpeg output is never
 persisted.
 
 SHA-256 checksums detect accidental or later byte changes; they are not a
-signature, trusted timestamp, or legal chain of custody. Signed manifests and
-external timestamping remain future hardening work.
+signature, trusted timestamp, or legal chain of custody. Episode does not
+currently provide signed manifests or external timestamping.
