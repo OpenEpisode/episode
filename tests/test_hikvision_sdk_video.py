@@ -7,6 +7,7 @@ import json
 import sys
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +21,7 @@ from episode.plugins.hikvision.sdk.video_worker import (
     stream_capabilities,
 )
 from episode.plugins.models import PluginInstanceState
+from episode.recording.engine import RecordingEngine
 
 
 def _config() -> SDKDeviceConfig:
@@ -273,6 +275,170 @@ async def test_discovery_exits_and_repeated_captures_use_fresh_children(tmp_path
 
 
 @pytest.mark.asyncio
+async def test_refreshed_worker_does_not_publish_sources_before_discovery_reaps(tmp_path):
+    registry = FakeMediaRegistry()
+    previous = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        registry,
+        command=_worker_command(b"packet"),
+    )
+    assert await previous.start()
+    assert registry.sources
+    await previous.stop()
+    assert registry.sources == {}
+
+    marker = tmp_path / "refresh-discovery-ready"
+    replacement = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        registry,
+        command=_simple_worker_command(
+            f"print({_ready_line()!r}, flush=True)",
+            f"open({str(marker)!r}, 'w').close()",
+            "time.sleep(0.25)",
+        ),
+    )
+    startup = asyncio.create_task(replacement.start())
+    process = await _wait_for_process(replacement)
+    for _ in range(100):
+        if marker.exists():
+            break
+        await asyncio.sleep(0.01)
+    assert marker.exists()
+    await asyncio.sleep(0.02)
+
+    assert process.returncode is None
+    assert registry.sources == {}
+    assert await asyncio.wait_for(startup, timeout=2)
+    assert registry.sources
+    await replacement.stop()
+
+
+def _backpressured_capture_command(marker: Path, packet: bytes) -> list[str]:
+    encoded = base64.b64encode(packet).decode()
+    packet_message = {
+        "type": "video",
+        "length": len(packet),
+        "payload": encoded,
+    }
+    packet_line = MESSAGE_PREFIX + json.dumps(packet_message, separators=(",", ":"))
+    ready_line = _ready_line()
+    started_line = MESSAGE_PREFIX + json.dumps({"type": "preview_started"}, separators=(",", ":"))
+    stopped_line = MESSAGE_PREFIX + json.dumps({"type": "preview_stopped"}, separators=(",", ":"))
+    script = "\n".join(
+        (
+            "import json, pathlib, signal, sys",
+            f"marker = pathlib.Path({str(marker)!r})",
+            "count = int(marker.read_text()) if marker.exists() else 0",
+            "marker.write_text(str(count + 1))",
+            "sys.stdin.readline()",
+            f"print({ready_line!r}, flush=True)",
+            "for line in sys.stdin:",
+            "    command = json.loads(line)",
+            "    if command.get('type') == 'start':",
+            f"        print({started_line!r}, flush=True)",
+            "        if count == 1:",
+            "            signal.signal(signal.SIGTERM, signal.SIG_IGN)",
+            "            for _ in range(100000):",
+            f"                print({packet_line!r}, flush=True)",
+            f"            pathlib.Path({str(marker) + '.flooded'!r}).write_text('done')",
+            "        else:",
+            f"            print({packet_line!r}, flush=True)",
+            "    elif command.get('type') == 'stop':",
+            f"        print({stopped_line!r}, flush=True)",
+            "        break",
+        )
+    )
+    return [sys.executable, "-c", script]
+
+
+@pytest.mark.asyncio
+async def test_recorder_stop_helpers_finish_repeated_cancel_with_full_video_queue(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(video_runtime, "VIDEO_STOP_TIMEOUT_SECONDS", 0.05)
+    marker = tmp_path / "capture-process-count"
+    registry = FakeMediaRegistry()
+    worker = HikvisionSDKVideoWorker(
+        tmp_path,
+        _config(),
+        registry,
+        command=_backpressured_capture_command(marker, b"packet"),
+    )
+    assert await worker.start()
+
+    push_started = asyncio.Event()
+
+    async def block_recorder(_chunk):
+        push_started.set()
+        await asyncio.Event().wait()
+
+    handler = asyncio.create_task(
+        registry.sources["hikvision-sdk:main"].video_handler(block_recorder)
+    )
+    process = await _wait_for_process(worker)
+    for _ in range(200):
+        queue = worker._video_queue
+        if queue is not None and queue.full() and queue._putters:
+            break
+        await asyncio.sleep(0.01)
+    assert push_started.is_set()
+    assert worker._video_queue is not None
+    assert worker._video_queue.full()
+    assert worker._video_queue._putters
+    assert process.returncode is None
+    assert not Path(str(marker) + ".flooded").exists()
+
+    recording = SimpleNamespace(
+        video_handler=block_recorder,
+        handler_task=handler,
+        proc=None,
+        feed=None,
+        stop_signaled_proc=None,
+    )
+    RecordingEngine._graceful_signal_process(recording)
+    stop = asyncio.create_task(RecordingEngine._await_handler_stop(recording))
+    try:
+        await asyncio.wait_for(asyncio.shield(stop), timeout=5)
+    finally:
+        if not stop.done():
+            stop.cancel()
+        if not handler.done():
+            handler.cancel()
+        reader = worker._reader_task
+        if reader is not None and not reader.done():
+            reader.cancel()
+            await asyncio.gather(reader, return_exceptions=True)
+        if process.returncode is None:
+            process.kill()
+        if process.stdout is not None:
+            await process.stdout.read()
+        await process.wait()
+        await asyncio.gather(stop, handler, return_exceptions=True)
+        if worker._process is not None:
+            await worker._finish_process()
+
+    assert handler.done()
+    assert worker._process is None
+    assert recording.handler_task is None
+
+    pushed = asyncio.Event()
+
+    async def push_next(_chunk):
+        pushed.set()
+
+    next_capture = asyncio.create_task(
+        registry.sources["hikvision-sdk:main"].video_handler(push_next)
+    )
+    await asyncio.wait_for(pushed.wait(), timeout=2)
+    next_capture.cancel()
+    await asyncio.wait_for(asyncio.gather(next_capture, return_exceptions=True), timeout=2)
+    assert worker._process is None
+    await worker.stop()
+
+
+@pytest.mark.asyncio
 async def test_repeated_start_does_not_repeat_discovery(tmp_path):
     marker = tmp_path / "discoveries"
     stream = {
@@ -321,9 +487,11 @@ async def test_capture_rejects_changed_stream_before_preview(tmp_path):
     with pytest.raises(RuntimeError, match="selected source is unavailable"):
         await capture(lambda _chunk: asyncio.sleep(0))
     assert worker._process is None
-    assert registry.sources
+    assert registry.sources == {}
     assert worker.status().state == PluginInstanceState.RUNNING
     assert worker.status().details["last_capture_failure"]
+    assert worker.status().details["available_sources"] == []
+    assert "hikvision-sdk:main" in worker.status().details["unavailable_sources"]
     await worker.stop()
 
 
@@ -560,6 +728,8 @@ async def test_missing_preview_start_times_out_and_reaps_capture_child(tmp_path,
         await registry.sources["hikvision-sdk:main"].video_handler(lambda _: None)
     assert worker._process is None
     assert registry.sources
+    assert "timed out" in (worker.status().details["last_capture_failure"] or "").lower()
+    assert "last capture failed" in worker.status().summary.lower()
     await worker.stop()
 
 
