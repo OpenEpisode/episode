@@ -196,6 +196,22 @@ timeout, and no retries or history. A slow or unavailable destination cannot
 stop capture, but a notification can be lost during failure, overload,
 shutdown, or restart.
 
+## Recording alerts
+
+**System → Alerts** lists warning alerts for retained, incomplete recordings
+whose HLS playlist validation or finalization needs review. Open the related
+Evidence and Episode to inspect the preserved recording components and their
+diagnostics. The alerts disappear when their source Evidence expires under the
+retention policy.
+
+The list is newest first and paginated. An empty page means there are no alerts
+to show for that page and view; it is not a report of overall recording or
+system health. If a refresh fails, the page keeps the last successful results
+for that same page and query with a stale notice. Use **Retry** to refresh them.
+If no results have loaded for the current view, the page shows a generic error
+and a **Try again** button. Changing page or query never reuses another view's
+results.
+
 ## Recordings and live review
 
 Recordings are rolling HLS/fMP4 bundles. Each participating camera contributes

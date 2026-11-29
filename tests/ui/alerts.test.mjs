@@ -10,11 +10,8 @@ const source = await readFile(
 );
 const apiUrl = moduleUrl(`
   export async function api(path) {
-    globalThis.alertApiPath = path;
     globalThis.alertApiPaths.push(path);
-    if (globalThis.alertFailure) throw new Error(globalThis.alertFailure);
-    if (path.includes("limit=1")) return globalThis.alertProbeResponse;
-    return globalThis.alertResponse;
+    return globalThis.alertApiHandler(path);
   }
 `);
 const componentsUrl = moduleUrl(`
@@ -34,8 +31,24 @@ const formatUrl = moduleUrl(`
 const viewUrl = moduleUrl(`
   export function showContent(html) { globalThis.alertHtml = html; }
   export function showError(error) { globalThis.alertError = error; }
-  export function showLoading() { globalThis.alertLoading = true; }
+  export function showLoading() { globalThis.alertLoading += 1; }
 `);
+
+globalThis.alertApiPaths = [];
+globalThis.alertHtml = "";
+globalThis.alertLoading = 0;
+globalThis.alertRetryListener = null;
+globalThis.document = {
+  querySelector(selector) {
+    if (selector !== "[data-alert-retry]" || !globalThis.alertHtml.includes("data-alert-retry")) return null;
+    return {
+      addEventListener(event, listener) {
+        if (event === "click") globalThis.alertRetryListener = listener;
+      },
+    };
+  },
+};
+
 const module = await import(moduleUrl(
   source
     .replace('"./api.js"', JSON.stringify(apiUrl))
@@ -45,26 +58,35 @@ const module = await import(moduleUrl(
     .replace('"./view.js"', JSON.stringify(viewUrl)),
 ));
 
+function reset(handler) {
+  globalThis.alertApiHandler = handler;
+  globalThis.alertApiPaths = [];
+  globalThis.alertHtml = "";
+  globalThis.alertLoading = 0;
+  globalThis.alertRetryListener = null;
+}
+
+function sampleAlert(id, title = id) {
+  return {
+    id,
+    code: "invalid_hls_playlist",
+    title,
+    message: "The playlist was empty.",
+    created_at: "2026-10-01T10:00:00Z",
+    device_id: "camera-one",
+    evidence_id: `evidence-${id}`,
+  };
+}
+
 test("alerts render newest first with evidence and episode links", () => {
   const html = module.renderAlertsPage([
     {
-      id: "old",
-      code: "hls_finalization",
-      title: "Older alert",
-      message: "Older message",
+      ...sampleAlert("old", "Older alert"),
       created_at: "2026-10-01T09:00:00Z",
-      device_id: "camera-old",
-      evidence_id: "evidence-old",
       episode_id: "episode-old",
     },
     {
-      id: "new",
-      code: "hls_finalization",
-      title: "Newer alert",
-      message: "The playlist was empty.",
-      created_at: "2026-10-01T10:00:00Z",
-      device_id: "camera-new",
-      evidence_id: "evidence-new",
+      ...sampleAlert("new", "Newer alert"),
       episode_id: null,
       ffmpeg_exit_code: 1,
       playlist_validation: { valid: false, error: "No media segments" },
@@ -78,53 +100,115 @@ test("alerts render newest first with evidence and episode links", () => {
   assert.match(html, /href="#system\/alerts"/);
 });
 
-test("empty alerts page explains the normal state", () => {
+test("empty alerts only describe the current view", () => {
   const html = module.renderAlertsPage([]);
-  assert.match(html, /No alerts/);
-  assert.match(html, /operating normally/);
+  assert.match(html, /No alerts to show for this view/);
+  assert.doesNotMatch(html, /operating normally|system health/);
   assert.doesNotMatch(html, /system-alert-row/);
 });
 
-test("alerts request is bounded and paginated", async () => {
-  globalThis.alertResponse = [];
-  globalThis.alertProbeResponse = [];
-  globalThis.alertApiPaths = [];
-  globalThis.alertFailure = null;
-  await module.alerts(2);
-  assert.equal(globalThis.alertApiPath, "/alerts?limit=50&offset=50");
-  assert.match(globalThis.alertHtml, /Page 2/);
-});
-
-test("a full page probes for a real older page", async () => {
-  globalThis.alertFailure = null;
-  globalThis.alertResponse = Array.from({ length: 50 }, (_, index) => ({
-    id: `alert-${index}`,
-    title: `Alert ${index}`,
-    created_at: `2026-10-01T${String(index % 24).padStart(2, "0")}:00:00Z`,
-    evidence_id: `evidence-${index}`,
-  }));
-  globalThis.alertApiPaths = [];
-  globalThis.alertProbeResponse = [{ id: "alert-older" }];
-  await module.alerts(1);
+test("alerts request a bounded page and preserve query parameters in pagination", async () => {
+  reset(async path => path.includes("limit=1") ? [sampleAlert("older")] : Array.from(
+    { length: 50 },
+    (_, index) => sampleAlert(`page-${index}`),
+  ));
+  await module.alerts(1, new URLSearchParams("area_id=front-yard"));
   assert.deepEqual(globalThis.alertApiPaths, [
     "/alerts?limit=50&offset=0",
     "/alerts?limit=1&offset=50",
   ]);
   assert.match(globalThis.alertHtml, /Older →/);
+  assert.match(globalThis.alertHtml, /#system\/alerts\?area_id=front-yard&amp;page=2/);
 
-  globalThis.alertApiPaths = [];
-  globalThis.alertProbeResponse = [];
-  await module.alerts(1);
-  assert.deepEqual(globalThis.alertApiPaths, [
-    "/alerts?limit=50&offset=0",
-    "/alerts?limit=1&offset=50",
-  ]);
-  assert.doesNotMatch(globalThis.alertHtml, /Older →/);
+  reset(async path => path.includes("limit=1") ? [] : []);
+  await module.alerts(2, new URLSearchParams("area_id=front-yard"));
+  assert.deepEqual(globalThis.alertApiPaths, ["/alerts?limit=50&offset=50"]);
+  assert.match(globalThis.alertHtml, /Page 2/);
 });
 
-test("alerts expose API failures through the shared error state", async () => {
-  globalThis.alertFailure = "Alerts unavailable";
-  await module.alerts(1);
-  assert.equal(globalThis.alertError, "Alerts unavailable");
-  globalThis.alertFailure = null;
+test("same-page refresh failure keeps its successful results and retry recovers", async () => {
+  const parameters = new URLSearchParams("device_id=porch");
+  reset(async () => [sampleAlert("saved", "Saved alert")]);
+  await module.alerts(1, parameters);
+  assert.match(globalThis.alertHtml, /Saved alert/);
+
+  reset(async () => { throw new Error("credentials=must-not-be-rendered"); });
+  await module.alerts(1, parameters);
+  assert.match(globalThis.alertHtml, /Saved alert/);
+  assert.match(globalThis.alertHtml, /Alerts could not be refreshed/);
+  assert.match(globalThis.alertHtml, /last successful results for this page and query/);
+  assert.match(globalThis.alertHtml, /data-alert-retry/);
+  assert.doesNotMatch(globalThis.alertHtml, /credentials=must-not-be-rendered/);
+  assert.equal(globalThis.alertLoading, 0);
+
+  const retry = globalThis.alertRetryListener;
+  reset(async () => [sampleAlert("recovered", "Recovered alert")]);
+  await retry();
+  assert.match(globalThis.alertHtml, /Recovered alert/);
+  assert.doesNotMatch(globalThis.alertHtml, /could not be refreshed|could not be loaded|Refreshing alerts/);
+});
+
+test("initial failure is generic, credential-free, and has an accessible retry", async () => {
+  const parameters = new URLSearchParams("page=3&area_id=garage");
+  reset(async () => { throw new Error("Authorization: Bearer hidden-token"); });
+  await module.alerts(3, parameters);
+  assert.match(globalThis.alertHtml, /Alerts could not be loaded/);
+  assert.match(globalThis.alertHtml, /Check your connection and try again/);
+  assert.match(globalThis.alertHtml, /<button type="button"[^>]*data-alert-retry/);
+  assert.match(globalThis.alertHtml, /role="alert"/);
+  assert.doesNotMatch(globalThis.alertHtml, /hidden-token|Authorization/);
+
+  const retry = globalThis.alertRetryListener;
+  reset(async () => [sampleAlert("recovered-page-three", "Recovered page three")]);
+  await retry();
+  assert.deepEqual(globalThis.alertApiPaths, ["/alerts?limit=50&offset=100"]);
+  assert.match(globalThis.alertHtml, /Recovered page three/);
+  assert.doesNotMatch(globalThis.alertHtml, /could not be loaded|data-alert-retry/);
+});
+
+test("late page or query responses never replace the currently requested results", async () => {
+  let resolveFirst;
+  let resolveSecond;
+  reset(path => path.includes("offset=0")
+    ? new Promise(resolve => { resolveFirst = resolve; })
+    : new Promise(resolve => { resolveSecond = resolve; }));
+
+  const first = module.alerts(1, new URLSearchParams("area_id=first"));
+  const second = module.alerts(2, new URLSearchParams("area_id=second"));
+  resolveSecond([sampleAlert("second", "Second query page two")]);
+  await second;
+  assert.match(globalThis.alertHtml, /Second query page two/);
+
+  resolveFirst([sampleAlert("first", "First query page one")]);
+  await first;
+  assert.match(globalThis.alertHtml, /Second query page two/);
+  assert.doesNotMatch(globalThis.alertHtml, /First query page one/);
+});
+
+test("a late alert response does not replace a different current view", async () => {
+  let resolveResponse;
+  reset(() => new Promise(resolve => { resolveResponse = resolve; }));
+  const pending = module.alerts(1, new URLSearchParams("view=alerts"));
+  module.cancelAlertsRequest();
+  globalThis.alertHtml = "<main>Current different view</main>";
+  resolveResponse([sampleAlert("late", "Late alert result")]);
+  await pending;
+  assert.equal(globalThis.alertHtml, "<main>Current different view</main>");
+});
+
+test("a failed query never borrows a different query's cached page", async () => {
+  reset(async () => [sampleAlert("other-query", "Other query result")]);
+  await module.alerts(1, new URLSearchParams("status=old"));
+
+  reset(async () => { throw new Error("private failure detail"); });
+  await module.alerts(1, new URLSearchParams("status=current"));
+  assert.match(globalThis.alertHtml, /Alerts could not be loaded/);
+  assert.doesNotMatch(globalThis.alertHtml, /Other query result|private failure detail/);
+});
+
+test("a malformed response is an error rather than a successful empty result", async () => {
+  reset(async () => ({ alerts: [] }));
+  await module.alerts(1, new URLSearchParams("response=malformed"));
+  assert.match(globalThis.alertHtml, /Alerts could not be loaded/);
+  assert.doesNotMatch(globalThis.alertHtml, /No alerts to show for this view/);
 });
