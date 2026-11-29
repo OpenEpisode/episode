@@ -1,8 +1,8 @@
 from __future__ import annotations
 
-import asyncio
 import os
 import re
+from dataclasses import asdict
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, HTTPException, Query, Response
@@ -70,43 +70,6 @@ def _safe_exit_code(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _storage_summary(data_dir: str) -> dict[str, int | None]:
-    data_bytes = 0
-    stack = [data_dir] if data_dir and os.path.isdir(data_dir) else []
-    while stack:
-        directory = stack.pop()
-        try:
-            entries = os.scandir(directory)
-        except OSError:
-            continue
-        with entries:
-            for entry in entries:
-                try:
-                    if entry.is_symlink():
-                        continue
-                    if entry.is_dir(follow_symlinks=False):
-                        stack.append(entry.path)
-                    elif entry.is_file(follow_symlinks=False):
-                        data_bytes += entry.stat(follow_symlinks=False).st_size
-                except OSError:
-                    continue
-
-    total_bytes = None
-    free_bytes = None
-    if data_dir and os.path.isdir(data_dir):
-        try:
-            filesystem = os.statvfs(data_dir)
-            total_bytes = filesystem.f_frsize * filesystem.f_blocks
-            free_bytes = filesystem.f_frsize * filesystem.f_bavail
-        except OSError:
-            pass
-    return {
-        "data_bytes": data_bytes,
-        "filesystem_total_bytes": total_bytes,
-        "filesystem_free_bytes": free_bytes,
-    }
-
-
 def _sanitize(value, private_path: str):
     if isinstance(value, dict):
         return {
@@ -153,7 +116,7 @@ def system_router(context: ApiContext) -> APIRouter:
             if context.operations
             else {"status": current_status(), "services": [], "integrations": []}
         )
-        diagnostics["storage"] = await asyncio.to_thread(_storage_summary, context.data_dir)
+        diagnostics["storage"] = asdict(context.storage_usage.snapshot())
         if context.retention:
             await context.retention.get_policy()
             retention = context.retention.status()

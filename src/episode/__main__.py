@@ -37,6 +37,7 @@ from episode.plugins.external import discover_external_plugins, external_plugin_
 from episode.recording.engine import RecordingEngine
 from episode.retention import RetentionService
 from episode.storage.repository import Repository
+from episode.storage.usage import StorageUsage
 
 logger = logging.getLogger(__name__)
 
@@ -79,11 +80,13 @@ class Application:
         self._engine.set_finalizer(self._recorder.finalize_episode)
         self._recorder.set_evidence_sink(self._engine.ingest_recording_evidence)
         self._thumbnails = ThumbnailCache(Path(config.data_dir) / "cache" / "thumbnails")
+        self._storage_usage = StorageUsage(config.data_dir)
         self._retention = RetentionService(
             self._repo,
             config.data_dir,
             self._thumbnails,
             active_paths=self._recorder.active_file_paths,
+            storage_usage=self._storage_usage,
         )
         self._snapshotter = SnapshotEngine(
             self._bus,
@@ -145,6 +148,7 @@ class Application:
             current_views=self._current_views,
             thumbnail_cache=self._thumbnails,
             retention=self._retention,
+            storage_usage=self._storage_usage,
             recorder=self._recorder,
             engine=self._engine,
             capture_profiles=self._capture_profiles,
@@ -236,6 +240,13 @@ class Application:
             self._episode_started_webhook.stop,
         )
         log_startup_phase("webhook settings")
+
+        await self._lifecycle.start(
+            "Storage usage",
+            self._storage_usage.start,
+            self._storage_usage.stop,
+        )
+        log_startup_phase("storage usage scheduling")
 
         logger.info("Starting visual Evidence retention...")
         await self._lifecycle.start(

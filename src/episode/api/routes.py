@@ -25,6 +25,7 @@ from episode.media.timelapse import TimelapseService
 from episode.notifications import EpisodeStartedWebhookSettingsService
 from episode.recording.engine import RecordingEngine
 from episode.retention import RetentionService
+from episode.storage.usage import StorageUsage
 
 
 def create_api(
@@ -38,6 +39,7 @@ def create_api(
     current_views: CurrentViewService | None = None,
     thumbnail_cache: ThumbnailCache | None = None,
     retention: RetentionService | None = None,
+    storage_usage: StorageUsage | None = None,
     recorder: RecordingEngine | None = None,
     engine: EpisodeEngine | None = None,
     capture_profiles: CaptureProfileService | None = None,
@@ -61,6 +63,7 @@ def create_api(
         thumbnails=thumbnail_cache
         or (ThumbnailCache(Path(data_dir) / "cache" / "thumbnails") if data_dir else None),
         retention=retention,
+        storage_usage=storage_usage,
         recorder=recorder,
         engine=engine,
         capture_profiles=capture_profiles,

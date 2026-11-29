@@ -13,6 +13,7 @@ from episode.media.previews import CurrentViewService
 from episode.media.timelapse import TimelapseService
 from episode.notifications import EpisodeStartedWebhookSettingsService
 from episode.retention import RetentionService
+from episode.storage.usage import StorageUsage
 
 if TYPE_CHECKING:
     from episode.engine.engine import EpisodeEngine
@@ -32,6 +33,7 @@ class ApiContext:
     current_views: CurrentViewService | None = None
     thumbnails: ThumbnailCache | None = None
     retention: RetentionService | None = None
+    storage_usage: StorageUsage | None = None
     recorder: Any | None = None
     engine: EpisodeEngine | None = None
     capture_profiles: CaptureProfileService | None = None
@@ -41,6 +43,8 @@ class ApiContext:
     def __post_init__(self) -> None:
         if self.timelapses is None:
             self.timelapses = TimelapseService(self.repository, self.data_dir)
+        if self.storage_usage is None:
+            self.storage_usage = StorageUsage(self.data_dir)
 
     def public_integrations(self) -> list[dict]:
         return self.operations.integrations(detailed=False) if self.operations else []

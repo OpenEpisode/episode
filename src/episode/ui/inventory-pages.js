@@ -664,6 +664,15 @@ function renderEpisodeLifecycleSettings(settings = {}) {
   </section>`;
 }
 
+function storageSizeLabel(storage) {
+  const size = storage.data_bytes == null ? null : fmtBytes(storage.data_bytes);
+  if (storage.state === "calculating") return "Calculating…";
+  if (size == null) return "Unavailable";
+  if (storage.state === "stale") return `${size} (approximate, updating)`;
+  if (storage.state === "failed") return `${size} (last measurement)`;
+  return size;
+}
+
 function systemOverview(diagnostics, services, filesystemLabel, installationSettings) {
   const status = diagnostics.status;
   const savedExternalUrl = installationSettings?.external_url || "";
@@ -685,7 +694,7 @@ function systemOverview(diagnostics, services, filesystemLabel, installationSett
       <div><dt>Version</dt><dd>v${status.version}</dd></div>
       <div><dt>Active recordings</dt><dd>${status.active_recordings}</dd></div>
       <div><dt>Integrations</dt><dd>${status.integrations.healthy}/${status.integrations.total} healthy</dd></div>
-      <div><dt>Episode data</dt><dd>${fmtBytes(diagnostics.storage.data_bytes)}</dd></div>
+      <div><dt>Episode data</dt><dd>${storageSizeLabel(diagnostics.storage)}</dd></div>
       <div><dt>Filesystem available</dt><dd>${filesystemLabel}</dd></div>
     </dl>
     <section class="section system-installation-settings">
@@ -753,7 +762,7 @@ export async function systemStatus(requestedSection = "overview") {
       </section>`;
     } else if (section === "storage") {
       content = `<dl class="detail-facts section system-storage-facts">
-          <div><dt>Episode data</dt><dd>${fmtBytes(diagnostics.storage.data_bytes)}</dd></div>
+          <div><dt>Episode data</dt><dd>${storageSizeLabel(diagnostics.storage)}</dd></div>
           <div><dt>Filesystem available</dt><dd>${filesystemLabel}</dd></div>
         </dl>
         ${renderRetentionSettings(retention)}`;
