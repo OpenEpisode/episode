@@ -304,3 +304,41 @@ test("Integration diagnostics are readable while preserving raw JSON", () => {
   assert.match(html, /Main stream/);
   assert.match(html, /View raw JSON/);
 });
+
+test("Episode data size says when it is calculating, approximate, or unavailable", async () => {
+  const diagnostics = globalThis.systemResponses["/diagnostics"];
+  const original = diagnostics.storage;
+  const render = async storage => {
+    diagnostics.storage = storage;
+    await module.systemStatus();
+    return globalThis.systemHtml.match(/<dt>Episode data<\/dt><dd>(.*?)<\/dd>/)[1];
+  };
+  try {
+    assert.match(
+      await render({ state: "calculating", data_bytes: null, measured_at: null }),
+      /^Calculating/,
+    );
+    assert.doesNotMatch(
+      await render({ state: "calculating", data_bytes: null, measured_at: null }),
+      /^0/,
+    );
+    assert.equal(
+      await render({ state: "fresh", data_bytes: 2048, measured_at: "2026-08-27T12:00:00Z" }),
+      "2048",
+    );
+    assert.match(
+      await render({ state: "stale", data_bytes: 2048, measured_at: "2026-08-27T12:00:00Z" }),
+      /^2048 .*updating/i,
+    );
+    assert.match(
+      await render({ state: "failed", data_bytes: 2048, measured_at: "2026-08-27T12:00:00Z" }),
+      /^2048 .*last measurement/i,
+    );
+    assert.match(
+      await render({ state: "failed", data_bytes: null, measured_at: null }),
+      /^Unavailable/,
+    );
+  } finally {
+    diagnostics.storage = original;
+  }
+});

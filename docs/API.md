@@ -243,6 +243,19 @@ reconnect count, and safe exit information. Recent issues identify incomplete
 recording Evidence across application restarts. The compact `/api/v1/status`
 endpoint continues to expose only aggregate health and active-recording count.
 
+The diagnostics `storage` object is served from a cache and never scans the data
+directory while handling a request. `state` is `calculating` (no scan has
+finished; `data_bytes` and `measured_at` are `null`), `fresh` (growth since
+`measured_at` is picked up by the next scan, normally within 15 minutes), `stale` (a managed
+change the cache could not size happened since the last scan, so `data_bytes` is
+approximate until the next one), or `failed` (the latest scan failed and
+`data_bytes` is the last known value, if any). `measured_at` is when the last scan
+finished. `filesystem_total_bytes` and `filesystem_free_bytes` are read live and
+are `null` when unavailable. The `retention` object adds `last_run` with
+`state` (`running`, `completed`, `failed`, or `cancelled`), `examined`, `expired`,
+`skipped`, `failed`, `started_at`, and `finished_at`. These are counts and
+timestamps only; no path or error text is included.
+
 `GET /api/v1/alerts` returns a bounded newest-first collection of warning alerts
 derived from unexpired `incomplete_recording` Evidence whose finalization reason
 is `invalid_hls_playlist` or `incomplete_hls_finalization`. It accepts `limit`

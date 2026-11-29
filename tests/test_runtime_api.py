@@ -11,6 +11,7 @@ from episode.api.runtime import OperationalView
 from episode.config import EpisodeConfig
 from episode.domain.models import Area, CapabilityConfig, Device, Episode, Event, Evidence
 from episode.storage.repository import Repository
+from episode.storage.usage import StorageUsage
 
 
 def _operations(*, snapshots_enabled=False, snapshot_event_types=()) -> OperationalView:
@@ -202,7 +203,9 @@ def test_snapshot_event_policy_is_visible_as_enabled_for_doorbell_events():
 
 @pytest.mark.asyncio
 async def test_status_is_compact_and_diagnostics_are_separate():
-    app = create_api(object(), operations=_operations())
+    storage_usage = StorageUsage("")
+    await storage_usage.refresh()
+    app = create_api(object(), operations=_operations(), storage_usage=storage_usage)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         status_response = await client.get("/api/v1/status")
@@ -230,10 +233,13 @@ async def test_status_is_compact_and_diagnostics_are_separate():
     diagnostics = diagnostics_response.json()
     assert len(diagnostics["integrations"]) == 5
     assert diagnostics["storage"] == {
+        "state": "fresh",
         "data_bytes": 0,
+        "measured_at": diagnostics["storage"]["measured_at"],
         "filesystem_total_bytes": None,
         "filesystem_free_bytes": None,
     }
+    assert diagnostics["storage"]["measured_at"] is not None
     onvif = next(item for item in diagnostics["integrations"] if item["type"] == "onvif")
     assert len(onvif["details"]["instances"][0]["details"]["event_topics"]) == 200
     event_api = next(item for item in diagnostics["integrations"] if item["type"] == "event_api")
@@ -320,7 +326,11 @@ async def test_diagnostics_export_reports_storage_and_redacts_private_values(tmp
             )
             return result
 
-    app = create_api(object(), str(tmp_path), operations=UnsafeDiagnostics())
+    storage_usage = StorageUsage(str(tmp_path))
+    await storage_usage.refresh()
+    app = create_api(
+        object(), str(tmp_path), operations=UnsafeDiagnostics(), storage_usage=storage_usage
+    )
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         response = await client.get("/api/v1/diagnostics/export")

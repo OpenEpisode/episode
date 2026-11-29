@@ -1047,11 +1047,18 @@ class Repository:
         )
         await self._conn.commit()
 
-    async def list_visual_evidence_before(self, cutoff: datetime) -> list[Evidence]:
-        """Visual Evidence old enough to expire whose Episode is sealed or absent.
+    async def list_visual_evidence_before(
+        self,
+        cutoff: datetime,
+        *,
+        after: tuple[datetime, str] | None = None,
+        limit: int = 200,
+    ) -> list[Evidence]:
+        """One page of visual Evidence old enough to expire whose Episode is sealed or absent.
 
         Evidence of an ACTIVE, QUIESCENT, or FINALIZING Episode is never a candidate;
-        Evidence with no Episode ages out on its own.
+        Evidence with no Episode ages out on its own. Keyset-paged on (timestamp, id) so
+        memory stays bounded and an item skipped this run cannot be returned forever.
         """
         rows = await self._conn.execute_fetchall(
             f"{_EVIDENCE_SELECT} "
@@ -1060,8 +1067,16 @@ class Repository:
             "AND (e.episode_id IS NULL OR ep.state IN (?, ?)) "
             "AND (e.mime_type LIKE 'image/%' OR e.mime_type LIKE 'video/%' "
             "OR e.evidence_type IN ('recording', 'incomplete_recording')) "
-            "ORDER BY e.timestamp ASC",
-            (_utc_iso(cutoff), *_SEALED_STATES),
+            "AND (? IS NULL OR (e.timestamp, e.id) > (?, ?)) "
+            "ORDER BY e.timestamp ASC, e.id ASC LIMIT ?",
+            (
+                _utc_iso(cutoff),
+                *_SEALED_STATES,
+                _utc_iso(after[0]) if after else None,
+                _utc_iso(after[0]) if after else None,
+                after[1] if after else None,
+                limit,
+            ),
         )
         return [self._row_to_evidence(row) for row in rows]
 

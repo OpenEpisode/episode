@@ -8,11 +8,13 @@ import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from enum import Enum
 from pathlib import Path
 
 from episode.api.thumbnails import ThumbnailCache
 from episode.domain.models import Event, Evidence
 from episode.storage.repository import Repository
+from episode.storage.usage import StorageUsage
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +35,39 @@ class RetentionPolicy:
         return "configured" if self.confirmed_at else "unconfirmed"
 
 
+class RetentionOutcome(str, Enum):
+    """What happened to one candidate; every outcome but ``failed`` is final for the sweep."""
+
+    EXPIRED = "expired"
+    SKIPPED_INELIGIBLE = "skipped_ineligible"
+    SKIPPED_ACTIVE = "skipped_active"
+    FAILED = "failed"
+
+
+@dataclass
+class RetentionRunProgress:
+    """Counts and timestamps for one sweep. Never carries a path or an error message."""
+
+    state: str = "running"
+    examined: int = 0
+    expired: int = 0
+    skipped: int = 0
+    failed: int = 0
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+    def public(self) -> dict:
+        return {
+            "state": self.state,
+            "examined": self.examined,
+            "expired": self.expired,
+            "skipped": self.skipped,
+            "failed": self.failed,
+            "started_at": self.started_at.isoformat() if self.started_at else None,
+            "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+        }
+
+
 class RetentionService:
     """Expire Episode-managed visual material under one global policy."""
 
@@ -44,12 +79,19 @@ class RetentionService:
         *,
         active_paths: Callable[[], set[str]] | None = None,
         interval_seconds: float = 3600,
+        batch_size: int = 200,
+        storage_usage: StorageUsage | None = None,
     ) -> None:
+        if batch_size < 1:
+            raise ValueError("Retention batch size must be at least 1")
         self._repository = repository
         self._data_dir = data_dir
         self._thumbnails = thumbnails
         self._active_paths = active_paths or set
         self._interval_seconds = interval_seconds
+        self._batch_size = batch_size
+        self._storage_usage = storage_usage
+        self._last_run: RetentionRunProgress | None = None
         self._running = False
         self._task: asyncio.Task | None = None
         self._cleanup_lock = asyncio.Lock()
@@ -142,37 +184,82 @@ class RetentionService:
             if not policy.enabled:
                 return 0
             cutoff = observed_at - timedelta(days=policy.retention_days)
-            expired = 0
+            run = RetentionRunProgress(started_at=datetime.now(tz=timezone.utc))
+            self._last_run = run
             errors: list[str] = []
-
-            for evidence in await self._repository.list_visual_evidence_before(cutoff):
-                try:
-                    if await self._expire_evidence(evidence, observed_at):
-                        expired += 1
-                except Exception as error:
-                    logger.exception("Could not expire Evidence %s", evidence.id)
-                    errors.append(f"Evidence {evidence.id}: {error}")
-
             try:
-                expired += await self._expire_embedded_event_pictures(cutoff, observed_at)
-            except Exception as error:
-                logger.exception("Could not expire embedded Event pictures")
-                errors.append(f"Embedded Event pictures: {error}")
+                await self._sweep_evidence(cutoff, observed_at, run, errors)
+                await self._expire_embedded_event_pictures(cutoff, observed_at, run, errors)
+            except asyncio.CancelledError:
+                run.state = "cancelled"
+                run.finished_at = datetime.now(tz=timezone.utc)
+                raise
+            except Exception:
+                run.state = "failed"
+                run.finished_at = datetime.now(tz=timezone.utc)
+                raise
 
+            run.state = "completed"
+            run.finished_at = datetime.now(tz=timezone.utc)
             self._last_cleanup_at = observed_at
-            self._expired_count += expired
-            if errors:
-                self._failure_count += len(errors)
-                self._last_error = errors[0][:240]
-            else:
-                self._last_error = None
-            return expired
+            self._last_error = errors[0][:240] if errors else None
+            return run.expired
 
-    async def _expire_evidence(self, evidence: Evidence, expired_at: datetime) -> bool:
+    async def _sweep_evidence(
+        self,
+        cutoff: datetime,
+        observed_at: datetime,
+        run: RetentionRunProgress,
+        errors: list[str],
+    ) -> None:
+        after: tuple[datetime, str] | None = None
+        while True:
+            page = await self._repository.list_visual_evidence_before(
+                cutoff, after=after, limit=self._batch_size
+            )
+            for evidence in page:
+                await self._attempt(
+                    run,
+                    errors,
+                    f"Evidence {evidence.id}",
+                    self._expire_evidence(evidence, observed_at),
+                )
+            if len(page) < self._batch_size:
+                return
+            after = (page[-1].timestamp, page[-1].id)
+
+    async def _attempt(
+        self,
+        run: RetentionRunProgress,
+        errors: list[str],
+        label: str,
+        expiry,
+    ) -> None:
+        """Record one item's outcome; a failure is retried by the next sweep."""
+        run.examined += 1
+        try:
+            outcome = await expiry
+        except Exception as error:
+            logger.exception("Could not expire %s", label)
+            outcome = RetentionOutcome.FAILED
+            # The exception text can carry a filesystem path; only its type is reported.
+            errors.append(f"{label}: {type(error).__name__}")
+        if outcome is RetentionOutcome.EXPIRED:
+            run.expired += 1
+            self._expired_count += 1
+        elif outcome is RetentionOutcome.FAILED:
+            run.failed += 1
+            self._failure_count += 1
+        else:
+            run.skipped += 1
+        # Yield between items so cancellation and other tasks are never starved by a sweep.
+        await asyncio.sleep(0)
+
+    async def _expire_evidence(self, evidence: Evidence, expired_at: datetime) -> RetentionOutcome:
         # The candidate list is only a hint: re-read the lifecycle now, so Evidence whose
         # Episode is not closed (or was already expired) never loses its bytes.
         if not await self._repository.evidence_retention_eligible(evidence.id):
-            return False
+            return RetentionOutcome.SKIPPED_INELIGIBLE
         artifacts = await self._repository.visual_artifacts_for_evidence(evidence.id)
         shared = await self._shared_artifacts(artifacts, excluding_evidence_id=evidence.id)
         paths = {evidence.file_path, *(artifact.file_path for artifact in artifacts)} - {""}
@@ -196,9 +283,11 @@ class RetentionService:
         # reference is tombstoned and the shared artifact expires with its last reference.
         paths -= {artifact.file_path for artifact in shared}
         if self._contains_active_path(paths):
-            return False
+            return RetentionOutcome.SKIPPED_ACTIVE
 
+        freed = await asyncio.to_thread(self._measure, paths)
         await self._remove_paths(paths)
+        self._release(freed)
         await self._thumbnails.discard(evidence)
         if evidence.episode_id:
             timelapse_dir = Path(
@@ -213,7 +302,7 @@ class RetentionService:
             expired_at=expired_at,
             artifact_ids=[artifact.id for artifact in artifacts],
         )
-        return True
+        return RetentionOutcome.EXPIRED
 
     async def _shared_artifacts(
         self,
@@ -236,40 +325,46 @@ class RetentionService:
         self,
         cutoff: datetime,
         expired_at: datetime,
-    ) -> int:
-        expired = 0
+        run: RetentionRunProgress,
+        errors: list[str],
+    ) -> None:
         after: tuple[datetime, str] | None = None
         while True:
-            events = await self._repository.list_event_pictures_before(cutoff, after=after)
-            if not events:
-                break
+            events = await self._repository.list_event_pictures_before(
+                cutoff, after=after, limit=self._batch_size
+            )
             for event in events:
                 if not self._has_embedded_picture(event):
                     continue
-                if await self._expire_event_picture(event, expired_at):
-                    expired += 1
-            if len(events) < 500:
-                break
+                await self._attempt(
+                    run,
+                    errors,
+                    f"Event picture {event.id}",
+                    self._expire_event_picture(event, expired_at),
+                )
+            if len(events) < self._batch_size:
+                return
             last = events[-1]
             after = (last.timestamp, last.id)
-        return expired
 
-    async def _expire_event_picture(self, event: Event, expired_at: datetime) -> bool:
+    async def _expire_event_picture(self, event: Event, expired_at: datetime) -> RetentionOutcome:
         if not await self._repository.event_visual_retention_eligible(event.id):
-            return False
+            return RetentionOutcome.SKIPPED_INELIGIBLE
         artifacts = await self._repository.visual_artifacts_for_event(event.id)
         shared = await self._shared_artifacts(artifacts, excluding_event_id=event.id)
         paths = {event.raw_payload_path or "", *(item.file_path for item in artifacts)} - {""}
         paths -= {artifact.file_path for artifact in shared}
         if self._contains_active_path(paths):
-            return False
+            return RetentionOutcome.SKIPPED_ACTIVE
+        freed = await asyncio.to_thread(self._measure, paths)
         await self._remove_paths(paths)
+        self._release(freed)
         await self._repository.mark_event_visual_expired(
             event,
             expired_at=expired_at,
             artifact_ids=[artifact.id for artifact in artifacts],
         )
-        return True
+        return RetentionOutcome.EXPIRED
 
     @staticmethod
     def _has_embedded_picture(event: Event) -> bool:
@@ -286,6 +381,33 @@ class RetentionService:
         return any(
             os.path.abspath(path) in active for path in paths if not path.startswith("expired:")
         )
+
+    @staticmethod
+    def _measure(paths: set[str]) -> tuple[int, bool]:
+        """Size of the plain files about to be removed, and whether a directory is among them."""
+        freed = 0
+        has_directory = False
+        for path in paths:
+            if path.startswith("expired:"):
+                continue
+            try:
+                if os.path.isdir(path):
+                    has_directory = True
+                elif os.path.isfile(path):
+                    freed += os.path.getsize(path)
+            except OSError:
+                has_directory = True  # Unsized change: let the next scan reconcile it.
+        return freed, has_directory
+
+    def _release(self, freed: tuple[int, bool]) -> None:
+        """Tell the storage cache what the removal freed, or that it must be re-measured."""
+        if self._storage_usage is None:
+            return
+        size, has_directory = freed
+        if size:
+            self._storage_usage.adjust(-size)
+        if has_directory:
+            self._storage_usage.mark_stale()
 
     @staticmethod
     async def _remove_paths(paths: set[str]) -> None:
@@ -352,6 +474,7 @@ class RetentionService:
                 self._policy.confirmed_at.isoformat() if self._policy.confirmed_at else None
             ),
             "last_cleanup_at": self._last_cleanup_at.isoformat() if self._last_cleanup_at else None,
+            "last_run": self._last_run.public() if self._last_run else None,
             "initial_cleanup": self._initial_cleanup_state,
             "expired_count": self._expired_count,
             "failure_count": self._failure_count,

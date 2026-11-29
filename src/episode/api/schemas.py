@@ -172,7 +172,9 @@ class SystemStatusResponse(ApiModel):
 
 
 class StorageResponse(ApiModel):
-    data_bytes: int = 0
+    state: Literal["calculating", "fresh", "stale", "failed"] = "calculating"
+    data_bytes: int | None = None
+    measured_at: datetime | None = None
     filesystem_total_bytes: int | None = None
     filesystem_free_bytes: int | None = None
 

@@ -24,7 +24,7 @@ from episode.domain.models import (
     Evidence,
     IngestionReceipt,
 )
-from episode.retention import RetentionService
+from episode.retention import RetentionOutcome, RetentionService
 from episode.storage.bundles import read_journal
 from episode.storage.repository import Repository
 
@@ -141,8 +141,8 @@ async def test_a_stale_candidate_is_rechecked_at_delete_time(tmp_path, monkeypat
         evidence, path = await _snapshot(repository, tmp_path, "late", episode_id="episode-1")
         stale = [evidence]
 
-        async def stale_candidates(_cutoff):
-            return stale
+        async def stale_candidates(_cutoff, *, after=None, limit=200):
+            return stale if after is None else []
 
         monkeypatch.setattr(repository, "list_visual_evidence_before", stale_candidates)
         retention = _service(repository, tmp_path)
@@ -229,11 +229,11 @@ async def test_an_event_picture_sharing_evidence_bytes_survives_the_evidence(tmp
         original = await repository.get_evidence(evidence.id)
 
         # The Evidence is the first of the two references to be considered.
-        assert await retention._expire_evidence(original, NOW) is True
+        assert await retention._expire_evidence(original, NOW) is RetentionOutcome.EXPIRED
         assert path.exists(), "the Event's picture still points at these bytes"
         assert (await repository.get_event(event.id)).raw_payload_path == str(path)
 
-        assert await retention._expire_event_picture(event, NOW) is True
+        assert await retention._expire_event_picture(event, NOW) is RetentionOutcome.EXPIRED
         assert not path.exists()
         assert (await repository.get_raw_artifact(evidence.artifact_id)).file_path.startswith(
             "expired:"

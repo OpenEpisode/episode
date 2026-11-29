@@ -412,5 +412,31 @@ entries from the database and rebuilds the affected manifests. This repair never
 removes bytes and is safe to repeat. A cancelled sweep rolls back its uncommitted
 database writes and releases the cleanup lock.
 
+Cleanup works through candidates in bounded batches (200 at a time) ordered by
+time, so a large archive never becomes one list in memory or one long
+transaction; each item is expired and committed on its own. Every item ends in
+one outcome: expired, skipped because its Episode is not closed (or it was
+already handled), skipped because an active recording is still writing it, or
+failed. A skipped item is reconsidered by the next sweep. A failed item stays
+available and is retried by the next sweep; a file that is already missing is not
+a failure. **System → Storage** and the diagnostics report counts for the latest
+sweep (examined, expired, skipped, failed, and whether it completed, failed, or
+was cancelled) without file paths or error text; details stay in the log.
+Stopping Episode mid-sweep leaves every item either fully available or fully
+expired, and the next sweep continues from whatever remains.
+
 Retention consent, review before first deletion, and legal holds are separate
 decisions; this behavior does not change what is enabled or confirmed.
+
+### Storage size
+
+**System** shows how much space Episode data uses from a cache that a background
+scan refreshes about every 15 minutes, so opening the page never walks the data
+directory. Right after startup it shows **Calculating…** until the first scan
+finishes. Retention removals of known size adjust the figure immediately.
+Anything the cache cannot size (such as removing a recording bundle) or a change
+that overlaps a scan marks the figure **approximate, updating** until the next
+scan corrects it. If a scan fails the last measurement is shown and marked as
+such. Free and total filesystem space are read at request time. On very large
+archives a scan can take a while and generates read I/O; it does not block
+requests or capture.
