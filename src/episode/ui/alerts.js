@@ -219,8 +219,8 @@ export async function alerts(page = 1, parameters = new URLSearchParams()) {
       : [];
     if (!Array.isArray(nextPage)) throw new Error("Invalid alerts response");
     const result = { alerts: items, hasNext: nextPage.length > 0 };
-    cacheAlertPage(queryKey, result);
     if (requestId !== latestAlertRequest) return;
+    cacheAlertPage(queryKey, result);
     showAlertContent(renderAlertsPage(items, currentPage, result.hasNext, query));
   } catch {
     if (requestId !== latestAlertRequest) return;

@@ -185,6 +185,31 @@ test("late page or query responses never replace the currently requested results
   assert.doesNotMatch(globalThis.alertHtml, /First query page one/);
 });
 
+test("a superseded same-query response cannot overwrite the cached results", async () => {
+  let resolveOlder;
+  let resolveNewer;
+  let callCount = 0;
+  const parameters = new URLSearchParams("race=same-query");
+  reset(() => new Promise(resolve => {
+    callCount += 1;
+    if (callCount === 1) resolveOlder = resolve;
+    else resolveNewer = resolve;
+  }));
+
+  const olderRequest = module.alerts(1, parameters);
+  const newerRequest = module.alerts(1, parameters);
+  resolveNewer([sampleAlert("newer", "Newer same-query result")]);
+  await newerRequest;
+  resolveOlder([sampleAlert("older", "Older same-query result")]);
+  await olderRequest;
+
+  reset(async () => { throw new Error("refresh failed"); });
+  await module.alerts(1, parameters);
+  assert.match(globalThis.alertHtml, /Newer same-query result/);
+  assert.match(globalThis.alertHtml, /Alerts could not be refreshed/);
+  assert.doesNotMatch(globalThis.alertHtml, /Older same-query result/);
+});
+
 test("a late alert response does not replace a different current view", async () => {
   let resolveResponse;
   reset(() => new Promise(resolve => { resolveResponse = resolve; }));
