@@ -100,6 +100,7 @@ class RetentionService:
         self._expired_count = 0
         self._failure_count = 0
         self._policy = RetentionPolicy()
+        self._policy_unreadable = False
         self._initial_cleanup_state = "pending"
 
     async def start(self) -> None:
@@ -122,6 +123,7 @@ class RetentionService:
 
     async def get_policy(self) -> RetentionPolicy:
         value = await self._repository.get_system_setting(RETENTION_POLICY_SETTING)
+        self._policy_unreadable = False
         if value is None:
             self._policy = RetentionPolicy()
             return self._policy
@@ -147,6 +149,7 @@ class RetentionService:
         except (KeyError, TypeError, ValueError, json.JSONDecodeError):
             logger.error("Invalid stored visual Evidence retention policy; using default")
             self._policy = RetentionPolicy()
+            self._policy_unreadable = True
         return self._policy
 
     async def get_retention_days(self) -> int:
@@ -173,6 +176,7 @@ class RetentionService:
             ),
         )
         self._policy = policy
+        self._policy_unreadable = False
         if enabled:
             await self.run_once()
         return policy
@@ -459,6 +463,15 @@ class RetentionService:
                 self._last_error = str(error)[:240]
                 logger.exception("Visual Evidence retention cleanup failed")
 
+    def warnings(self) -> list[str]:
+        """Stable codes for conditions the operator must see; never stored text."""
+        warnings = []
+        if self._policy_unreadable:
+            warnings.append("policy_unreadable")
+        if self._policy.enabled and self._policy.retention_days > DEFAULT_RETENTION_DAYS:
+            warnings.append("long_retention")
+        return warnings
+
     def status(self) -> dict:
         return {
             "running": self._running,
@@ -470,6 +483,7 @@ class RetentionService:
             "enabled": self._policy.enabled,
             "retention_days": self._policy.retention_days,
             "policy_state": self._policy.state,
+            "warnings": self.warnings(),
             "confirmed_at": (
                 self._policy.confirmed_at.isoformat() if self._policy.confirmed_at else None
             ),

@@ -256,6 +256,12 @@ are `null` when unavailable. The `retention` object adds `last_run` with
 `skipped`, `failed`, `started_at`, and `finished_at`. These are counts and
 timestamps only; no path or error text is included.
 
+`GET /api/v1/settings/retention` and the diagnostics `retention` object carry a
+`warnings` list of stable codes: `policy_unreadable` (the stored policy could not
+be read and the 30-day default is in effect) and `long_retention` (retention is
+enabled with a period above the 30-day default). The list is empty when neither
+applies; it never contains stored text.
+
 `GET /api/v1/alerts` returns a bounded newest-first collection of warning alerts
 derived from unexpired `incomplete_recording` Evidence whose finalization reason
 is `invalid_hls_playlist` or `incomplete_hls_finalization`. It accepts `limit`

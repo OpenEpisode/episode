@@ -238,6 +238,7 @@ class RetentionSettingsResponse(ApiModel):
     enabled: bool
     retention_days: int
     policy_state: Literal["unconfirmed", "configured", "disabled"]
+    warnings: list[Literal["policy_unreadable", "long_retention"]] = Field(default_factory=list)
     confirmed_at: datetime | None = None
     notice: str
     state: OperationalState
