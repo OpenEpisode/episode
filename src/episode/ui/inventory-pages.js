@@ -629,9 +629,10 @@ function renderRetentionSettings(retention) {
         <input name="retention_days" type="number" min="1" max="3650" required value="${retention.retention_days}">
       </label>
       <button type="submit" class="button button-primary system-retention-save">Save retention</button>
-      ${retention.policy_state === "unconfirmed" ? '<div class="field-span notice notice-warning"><strong>Confirmation required</strong><span>The active 30-day default has not yet been reviewed by an administrator.</span></div>' : ""}
+      ${retention.policy_state === "unconfirmed" ? '<div class="field-span notice notice-warning"><strong>Retention policy not yet confirmed</strong><span>The 30-day default is already active and removes eligible material; confirm it or choose another period.</span></div>' : ""}
       ${retention.policy_state === "disabled" ? '<div class="field-span notice notice-danger"><strong>Automatic deletion is disabled</strong><span>Managed visual Evidence will remain until manually removed.</span></div>' : ""}
-      <div class="field-span configuration-note">${escHtml(retention.notice)}</div>
+      ${(retention.warnings || []).includes("policy_unreadable") ? '<div class="field-span notice notice-warning"><span>The stored retention policy could not be read. The 30-day default is in effect. Review and confirm the policy.</span></div>' : ""}
+      <div class="field-span ${(retention.warnings || []).includes("long_retention") ? "notice notice-warning " : ""}configuration-note">${escHtml(retention.notice)}</div>
     </form>
   </section>`;
 }

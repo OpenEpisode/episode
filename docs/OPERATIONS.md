@@ -379,8 +379,15 @@ outside Episode are not governed by Episode's retention policy.
 ## Retention
 
 Episode automatically removes managed visual Evidence after 30 days by
-default. First-run setup requires an administrator to confirm that policy or
-choose another period under **System → Storage**.
+default, and that default is active from the first start, before anyone has
+confirmed it. Under **System → Storage** an administrator confirms the policy or
+chooses another period; confirming only acknowledges or changes it and is not a
+precondition for deletion.
+
+**System → Storage** also flags two conditions. If the stored policy cannot be
+read, Episode uses the 30-day default and says so; saving a policy clears the
+notice. If the period is longer than the 30-day default, the jurisdiction note is
+highlighted, because requirements for keeping surveillance material vary.
 
 Disabling automatic deletion requires confirmation and leaves a persistent UI
 warning. Cleanup runs initially in the background after startup recovery and

@@ -246,7 +246,9 @@ test("System separates overview, recording, and storage concerns", async () => {
   assert.match(globalThis.systemHtml, /requirements vary by jurisdiction/);
   assert.match(globalThis.systemHtml, /class="section system-retention"/);
   assert.match(globalThis.systemHtml, /class="system-retention-form"/);
-  assert.match(globalThis.systemHtml, /Confirmation required/);
+  assert.match(globalThis.systemHtml, /Retention policy not yet confirmed/);
+  assert.match(globalThis.systemHtml, /30-day default is already active and removes eligible material; confirm it or choose another period\./);
+  assert.doesNotMatch(globalThis.systemHtml, /Confirmation required|not yet been reviewed/);
   assert.match(globalThis.systemHtml, /name="retention_enabled"[^>]+checked/);
   assert.doesNotMatch(globalThis.systemHtml, /Interrupted recordings/);
 
@@ -340,5 +342,31 @@ test("Episode data size says when it is calculating, approximate, or unavailable
     );
   } finally {
     diagnostics.storage = original;
+  }
+});
+
+test("System Storage flags an unreadable policy and a period above the default", async () => {
+  const settings = globalThis.systemResponses["/settings/retention"];
+  const original = { ...settings };
+  try {
+    settings.warnings = ["policy_unreadable"];
+    await module.systemStatus("storage");
+    assert.match(
+      globalThis.systemHtml,
+      /The stored retention policy could not be read\. The 30-day default is in effect\. Review and confirm the policy\./,
+    );
+    assert.doesNotMatch(globalThis.systemHtml, /configuration-note notice/);
+
+    Object.assign(settings, { warnings: ["long_retention"], retention_days: 90 });
+    await module.systemStatus("storage");
+    assert.match(globalThis.systemHtml, /notice notice-warning configuration-note[^>]*>[^<]*jurisdiction/);
+    assert.doesNotMatch(globalThis.systemHtml, /could not be read/);
+
+    Object.assign(settings, { warnings: [], retention_days: 30 });
+    await module.systemStatus("storage");
+    assert.doesNotMatch(globalThis.systemHtml, /could not be read|notice-warning configuration-note/);
+  } finally {
+    Object.assign(settings, original);
+    if (!("warnings" in original)) delete settings.warnings;
   }
 });
