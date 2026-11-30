@@ -2,9 +2,14 @@ import { api } from "./api.js";
 import { pageHeader } from "./components.js";
 import { escHtml } from "./dom.js";
 import { fmtShort, plural, titleCase, trunc } from "./format.js";
-import { showContent, showError, showLoading } from "./view.js";
+import { showContent, showLoading } from "./view.js";
 
 export const ALERT_PAGE_SIZE = 50;
+const ALERT_PAGE_CACHE_LIMIT = 20;
+
+const alertPageCache = new Map();
+let latestAlertRequest = 0;
+let activeAlertRoute = null;
 
 function systemNavigation(active = "alerts") {
   const sections = [
@@ -81,32 +86,64 @@ export function renderAlertRow(alert) {
   </article>`;
 }
 
-function pagination(page, hasNext, count) {
-  const href = target => `#system/alerts?page=${target}`;
+function pagination(page, hasNext, count, parameters) {
+  const href = target => {
+    const query = new URLSearchParams(parameters);
+    query.set("page", String(target));
+    return `#system/alerts?${query}`;
+  };
   if (page === 1 && !hasNext) return "";
   return `<nav class="pagination system-alert-pagination" aria-label="Alert pages">
     ${page > 1
-      ? `<a class="button button-ghost" href="${href(page - 1)}">← Newer</a>`
+      ? `<a class="button button-ghost" href="${escHtml(href(page - 1))}">← Newer</a>`
       : '<span class="button button-ghost pagination-disabled">← Newer</span>'}
     <span class="pagination-summary">Page ${page} · ${plural(count, "alert")}</span>
     ${hasNext
-      ? `<a class="button button-ghost" href="${href(page + 1)}">Older →</a>`
+      ? `<a class="button button-ghost" href="${escHtml(href(page + 1))}">Older →</a>`
       : '<span class="button button-ghost pagination-disabled">Older →</span>'}
   </nav>`;
 }
 
-export function renderAlertsPage(alerts = [], page = 1, hasNext = alerts.length > ALERT_PAGE_SIZE) {
+function refreshStatus(status) {
+  if (status === "refreshing") {
+    return '<p class="system-alert-refreshing" role="status" aria-live="polite">Refreshing alerts…</p>';
+  }
+  if (status === "stale") {
+    return `<section class="notice notice-warning system-alert-refresh-notice" role="status" aria-live="polite">
+      <div><strong>Alerts could not be refreshed</strong><span>Showing the last successful results for this page and query.</span></div>
+      <button type="button" class="button button-ghost" data-alert-retry>Retry</button>
+    </section>`;
+  }
+  if (status === "error") {
+    return `<section class="section empty-state system-alert-empty system-alert-fetch-error" role="alert">
+      <h3>Alerts could not be loaded</h3>
+      <p>No results are available for this view yet. Check your connection and try again.</p>
+      <button type="button" class="button button-ghost" data-alert-retry>Try again</button>
+    </section>`;
+  }
+  return "";
+}
+
+export function renderAlertsPage(
+  alerts = [],
+  page = 1,
+  hasNext = alerts.length > ALERT_PAGE_SIZE,
+  parameters = new URLSearchParams(),
+  status = null,
+) {
   const ordered = [...alerts].sort((left, right) => {
     const leftTime = Date.parse(left?.created_at || "") || 0;
     const rightTime = Date.parse(right?.created_at || "") || 0;
     return rightTime - leftTime;
   });
   const visible = ordered.slice(0, ALERT_PAGE_SIZE);
-  const content = ordered.length
+  const content = status === "error"
+    ? refreshStatus(status)
+    : ordered.length
     ? `<div class="system-alert-list">${visible.map(renderAlertRow).join("")}</div>`
     : `<section class="section empty-state system-alert-empty">
-        <div class="empty-icon">✓</div><h3>No alerts</h3>
-        <p>Recording finalization and recovery are operating normally. Alerts remain here while their related Evidence is retained.</p>
+        <div class="empty-icon" aria-hidden="true">✓</div><h3>No alerts to show for this view</h3>
+        <p>Alerts appear here while their related Evidence is retained.</p>
       </section>`;
   return `${pageHeader({
     eyebrow: "Operations · System",
@@ -118,27 +155,85 @@ export function renderAlertsPage(alerts = [], page = 1, hasNext = alerts.length 
     <div class="system-content">
       <section class="section system-alerts-panel">
         <div class="system-section-heading"><div><h3>Recent alerts</h3><p>Newest alerts appear first. They remain available while the related Evidence is retained.</p></div><span class="badge badge-warning">${visible.length}${hasNext ? "+" : ""}</span></div>
+        ${status === "error" ? "" : refreshStatus(status)}
         ${content}
-        ${pagination(page, hasNext, visible.length)}
+        ${status === "error" ? "" : pagination(page, hasNext, visible.length, parameters)}
       </section>
     </div>
   </div>`;
 }
 
-export async function alerts(page = 1) {
+function normalizedParameters(parameters, page) {
+  const normalized = new URLSearchParams(parameters || "");
+  normalized.set("page", String(page));
+  normalized.sort();
+  return normalized;
+}
+
+function cacheAlertPage(key, value) {
+  alertPageCache.delete(key);
+  alertPageCache.set(key, value);
+  while (alertPageCache.size > ALERT_PAGE_CACHE_LIMIT) {
+    alertPageCache.delete(alertPageCache.keys().next().value);
+  }
+}
+
+function showAlertContent(html, retryable = false) {
+  showContent(html);
+  if (!retryable) return;
+  const retry = globalThis.document?.querySelector?.("[data-alert-retry]");
+  retry?.addEventListener("click", () => {
+    const route = activeAlertRoute;
+    if (route) return alerts(route.page, new URLSearchParams(route.parameters));
+  });
+}
+
+export function cancelAlertsRequest() {
+  latestAlertRequest += 1;
+  activeAlertRoute = null;
+}
+
+export async function alerts(page = 1, parameters = new URLSearchParams()) {
   const currentPage = Number.isInteger(page) && page > 0 ? page : 1;
-  showLoading();
+  const query = normalizedParameters(parameters, currentPage);
+  const queryKey = query.toString();
+  const requestId = ++latestAlertRequest;
+  activeAlertRoute = { page: currentPage, parameters: query };
+  const cached = alertPageCache.get(queryKey);
+  if (cached) {
+    alertPageCache.delete(queryKey);
+    alertPageCache.set(queryKey, cached);
+    showAlertContent(renderAlertsPage(cached.alerts, currentPage, cached.hasNext, query, "refreshing"));
+  } else {
+    showLoading();
+  }
   try {
     const offset = (currentPage - 1) * ALERT_PAGE_SIZE;
     const response = await api(`/alerts?limit=${ALERT_PAGE_SIZE}&offset=${offset}`);
-    const items = Array.isArray(response) ? response : [];
+    if (!Array.isArray(response)) throw new Error("Invalid alerts response");
+    const items = response;
     // The public endpoint caps page size at 50. Probe one item beyond a full
     // page so "Older" is only shown when another page actually exists.
     const nextPage = items.length === ALERT_PAGE_SIZE
       ? await api(`/alerts?limit=1&offset=${offset + ALERT_PAGE_SIZE}`)
       : [];
-    showContent(renderAlertsPage(items, currentPage, Array.isArray(nextPage) && nextPage.length > 0));
-  } catch (error) {
-    showError(error.message);
+    if (!Array.isArray(nextPage)) throw new Error("Invalid alerts response");
+    const result = { alerts: items, hasNext: nextPage.length > 0 };
+    if (requestId !== latestAlertRequest) return;
+    cacheAlertPage(queryKey, result);
+    showAlertContent(renderAlertsPage(items, currentPage, result.hasNext, query));
+  } catch {
+    if (requestId !== latestAlertRequest) return;
+    const previous = alertPageCache.get(queryKey);
+    showAlertContent(
+      renderAlertsPage(
+        previous?.alerts || [],
+        currentPage,
+        previous?.hasNext || false,
+        query,
+        previous ? "stale" : "error",
+      ),
+      true,
+    );
   }
 }

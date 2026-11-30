@@ -55,6 +55,40 @@ def _evidence(
     )
 
 
+def test_alert_api_openapi_shape_and_bounds():
+    schema = create_api(object()).openapi()
+    operation = schema["paths"]["/api/v1/alerts"]["get"]
+    parameters = {item["name"]: item for item in operation["parameters"]}
+
+    assert parameters["limit"]["in"] == "query"
+    assert parameters["limit"]["schema"]["default"] == 50
+    assert parameters["limit"]["schema"]["minimum"] == 1
+    assert parameters["limit"]["schema"]["maximum"] == 50
+    assert parameters["offset"]["schema"]["default"] == 0
+    assert parameters["offset"]["schema"]["minimum"] == 0
+
+    response = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    assert response["type"] == "array"
+    assert response["items"]["$ref"] == "#/components/schemas/AlertResponse"
+    properties = schema["components"]["schemas"]["AlertResponse"]["properties"]
+    assert properties["severity"]["const"] == "warning"
+    assert properties["code"]["enum"] == [
+        "invalid_hls_playlist",
+        "incomplete_hls_finalization",
+    ]
+    assert {
+        "id",
+        "title",
+        "message",
+        "created_at",
+        "device_id",
+        "episode_id",
+        "evidence_id",
+        "playlist_validation",
+        "ffmpeg_exit_code",
+    }.issubset(properties)
+
+
 @pytest.mark.asyncio
 async def test_finalization_alert_query_filters_expired_and_paginates(tmp_path):
     repository = await _repository_with_device(tmp_path)

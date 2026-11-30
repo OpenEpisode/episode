@@ -304,6 +304,9 @@
 .system-alert-diagnostics strong { color: var(--text-secondary); }
 .system-alert-pagination { margin-top: .85rem; }
 .system-alert-empty { margin: 0; min-height: 13rem; }
+.system-alert-refresh-notice { margin-bottom: .85rem; }
+.system-alert-refreshing { color: var(--text-muted); font-size: .8rem; margin: 0 0 .75rem; }
+.system-alert-fetch-error { border-color: color-mix(in srgb, var(--danger) 35%, var(--border)); }
 
 @media (max-width: 720px) {
   .system-alert-row { grid-template-columns: auto minmax(0, 1fr); }
