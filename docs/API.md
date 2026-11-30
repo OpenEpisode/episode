@@ -260,11 +260,43 @@ timestamps only; no path or error text is included.
 derived from unexpired `incomplete_recording` Evidence whose finalization reason
 is `invalid_hls_playlist` or `incomplete_hls_finalization`. It accepts `limit`
 (1–50, default 50) and `offset` (default 0), and returns a JSON array. Each
-alert is backed by one Evidence ID and includes its Device/Episode references,
-the safe playlist-validation diagnostics, and FFmpeg's exit code when known.
-Paths, stderr, credentials, and raw payloads are never included. Alerts are
-not acknowledged or stored separately: they disappear when their source
-Evidence expires under retention.
+alert is backed by one Evidence ID and has this shape:
+
+```json
+{
+  "id": "evidence-id",
+  "severity": "warning",
+  "code": "invalid_hls_playlist",
+  "title": "Recording playlist failed validation",
+  "message": "The recording was preserved as incomplete because its HLS playlist could not be validated (playlist_header_missing).",
+  "created_at": "2026-10-01T12:00:00Z",
+  "device_id": "camera-id",
+  "episode_id": "episode-id",
+  "evidence_id": "evidence-id",
+  "playlist_validation": {
+    "valid": false,
+    "error": "playlist_header_missing",
+    "fragment_count": 2,
+    "referenced_fragment_count": 0,
+    "unreferenced_fragment_count": 1,
+    "empty_fragment_count": 0,
+    "preserved_temporary_component_count": 0,
+    "temporary_components_preserved": false,
+    "playlist_temporary_preserved": false
+  },
+  "ffmpeg_exit_code": 1
+}
+```
+
+`episode_id` and `ffmpeg_exit_code` may be `null`. `playlist_validation.valid`
+and `playlist_validation.error` may also be `null`; diagnostic counts and
+booleans default to zero and false. `code` is `invalid_hls_playlist` when
+playlist validation fails or `incomplete_hls_finalization` when finalization
+leaves incomplete components. Both use `severity: "warning"`. The response is
+a JSON array, including when empty. Paths, stderr, credentials, and raw
+payloads are never included. Alerts are not acknowledged or stored separately:
+they disappear when their source Evidence expires under retention. The UI's
+page and retry state does not change this API contract.
 
 ## Recording components
 

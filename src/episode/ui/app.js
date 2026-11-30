@@ -1,5 +1,5 @@
 import { $, $$ } from "./dom.js";
-import { alerts } from "./alerts.js";
+import { alerts, cancelAlertsRequest } from "./alerts.js";
 import { closeCarousel } from "./evidence-gallery.js";
 import { captureProfiles, refreshCaptureProfileNotice } from "./capture-profiles.js";
 import { areas, devices, deviceView, systemStatus } from "./inventory-pages.js";
@@ -60,6 +60,7 @@ function navigate() {
   const view = segments[0];
   const args = segments.slice(1);
   const page = pageNumber(parameters);
+  if (view !== "system" || args[0] !== "alerts") cancelAlertsRequest();
 
   const navigationView = view === "device" ? "devices" : view;
   $$("nav a").forEach(link => {
@@ -91,7 +92,7 @@ function navigate() {
       : args[0] === "notifications"
       ? notifications()
       : args[0] === "alerts"
-      ? alerts(page)
+      ? alerts(page, parameters)
       : systemStatus(args[0]),
     welcome,
   };
