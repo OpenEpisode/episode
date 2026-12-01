@@ -300,6 +300,70 @@ cooperation: suppressing cancellation can delay dispatch and is unsupported.
 Keep matchers fast and nonblocking; synchronous plugin code cannot be preempted
 by these asynchronous timeouts.
 
+### Handler outcomes and Receipt diagnostics
+
+A matcher returning `False` is a normal nonmatch. A handler can also abstain by
+returning `HandlerResult()` (or another valid result with `claimed=False`,
+`status=accepted`, and no observation). Neither creates a claim or vetoes
+another handler. If no handler claims the delivery, Episode keeps its
+storage-only `accepted` Receipt.
+
+A claimed `accepted` result may contain no observation, one Event, or one
+Evidence. With no observation it also leaves a storage-only `accepted` Receipt.
+A claimed `ignored`, `rejected`, or `unmatched` result must contain no
+observation; it records that outcome without creating an Event, Evidence, or
+Episode. An `accepted` Event or Evidence is resolved by the core. For example,
+an unknown, disabled, or **Needs setup** Device can make that Receipt
+`unmatched`.
+
+```python
+from episode.plugin_api import HandlerResult, ReceiptStatus
+
+# Valid abstention: this handler makes no claim.
+return HandlerResult()
+
+# Valid claim, but the delivery has no canonical observation.
+return HandlerResult(claimed=True)
+
+# Deliberate outcomes never carry an Event or Evidence.
+return HandlerResult(claimed=True, status=ReceiptStatus.IGNORED)
+return HandlerResult(claimed=True, status=ReceiptStatus.REJECTED)
+return HandlerResult(claimed=True, status=ReceiptStatus.UNMATCHED)
+```
+
+Episode classifies these results as malformed: a return value other than
+`HandlerResult`, an unsupported status, a value of the wrong type in either
+observation field, both observation fields set, an observation without a claim,
+or an observation paired with any status other than `accepted`. A malformed
+result is a dispatch failure, not a deliberate rejection. It cannot provide a
+valid claim or observation. The external-plugin boundary accepts only the public
+`episode.plugin_api.EventObservation` and `EvidenceObservation` classes; an
+internal or otherwise lookalike observation object is malformed even if it has
+the same fields.
+
+Receipt precedence does not depend on handler registration or completion order:
+
+1. Two or more valid claims reject the Receipt as
+   `multiple_ingress_handlers_claimed_delivery`. This conflict takes precedence
+   over any other dispatch failure.
+2. With zero or one valid claim, any matcher exception, handler exception,
+   timeout, or malformed result rejects it as `ingress_handler_failed` and
+   blocks all interpretation. One or several failures have the same aggregate
+   outcome. A claimed `ignored`, `rejected`, or `unmatched` result is not itself
+   a dispatch failure.
+3. With one valid claim and no failures, Episode uses its declared outcome and
+   processes an observation only when its status is `accepted`.
+4. With no claims and no failures, Episode keeps the storage-only `accepted`
+   Receipt. A nonmatch or abstention does not veto another claim.
+
+The preserved Receipt records per-handler entries in its `metadata` under
+`ingress_handlers`. Each entry includes the registered handler ID and state;
+failures include a safe diagnostic such as `Handler failed.`, `Handler timed
+out.`, `Matcher failed.`, or `Malformed handler result.` Exception details are
+not copied into these public diagnostics. A multi-claim Receipt also records the
+claiming IDs under `handler_conflict`. See the [REST API guide](API.md#receipts-and-raw-deliveries)
+for how to find a Receipt and download its Raw Artifact.
+
 The adapter supplies the assigned Device and Area to normalized observations.
 A plugin cannot redirect an observation to an unassigned Device by changing its
 result. Use `dedup_key` only when the source protocol provides a genuinely

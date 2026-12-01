@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import shutil
 import socket
@@ -437,6 +438,239 @@ def create_plugin(context):
         artifact = await repository.get_raw_artifact(outcome.receipt.artifact_id)
         assert artifact is not None
         assert Path(artifact.file_path).read_bytes() == raw
+    finally:
+        await manager.stop()
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_events", "expected_evidence", "malformed"),
+    [
+        ("accepted_without_observation", ReceiptStatus.ACCEPTED, 0, 0, False),
+        ("accepted_event", ReceiptStatus.ACCEPTED, 1, 0, False),
+        ("accepted_evidence", ReceiptStatus.ACCEPTED, 0, 1, False),
+        ("ignored", ReceiptStatus.IGNORED, 0, 0, False),
+        ("rejected", ReceiptStatus.REJECTED, 0, 0, False),
+        ("unmatched", ReceiptStatus.UNMATCHED, 0, 0, False),
+        ("abstention", ReceiptStatus.ACCEPTED, 0, 0, False),
+        ("nonmatch", ReceiptStatus.ACCEPTED, 0, 0, False),
+        ("unsupported_result", ReceiptStatus.REJECTED, 0, 0, True),
+        ("unsupported_status", ReceiptStatus.REJECTED, 0, 0, True),
+        ("wrong_observation", ReceiptStatus.REJECTED, 0, 0, True),
+        ("internal_event_observation", ReceiptStatus.REJECTED, 0, 0, True),
+        ("internal_evidence_observation", ReceiptStatus.REJECTED, 0, 0, True),
+        ("both_observations", ReceiptStatus.REJECTED, 0, 0, True),
+        ("unclaimed_observation", ReceiptStatus.REJECTED, 0, 0, True),
+        ("ignored_with_event", ReceiptStatus.REJECTED, 0, 0, True),
+        ("rejected_with_event", ReceiptStatus.REJECTED, 0, 0, True),
+        ("unmatched_with_event", ReceiptStatus.REJECTED, 0, 0, True),
+    ],
+)
+async def test_external_ingress_result_matrix_is_enforced_at_facade(
+    tmp_path,
+    monkeypatch,
+    case,
+    expected_status,
+    expected_events,
+    expected_evidence,
+    malformed,
+):
+    plugin_root = tmp_path / "plugins" / "result-matrix"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "episode-plugin.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "result-matrix",
+                "name": "Result matrix",
+                "version": "1.0.0",
+                "plugin_api": "1",
+                "kind": "ingress",
+                "entrypoint": "plugin.py:create_plugin",
+            }
+        )
+    )
+    (plugin_root / "plugin.py").write_text(
+        """from episode.plugin_api import (
+    EventObservation, EvidenceObservation, HandlerRegistration, HandlerResult,
+    PluginState, PluginStatus, ReceiptStatus,
+)
+from episode.ingestion.models import (
+    EventObservation as InternalEventObservation,
+    EvidenceObservation as InternalEvidenceObservation,
+)
+
+class Plugin:
+    def __init__(self, context):
+        self.context = context
+    async def start(self):
+        self.context.ingress.register(HandlerRegistration(
+            id="outcomes",
+            matcher=lambda delivery: delivery.payload != b"nonmatch",
+            handler=self.handle,
+        ))
+    async def handle(self, delivery):
+        case = delivery.payload.decode()
+        event = EventObservation(
+            timestamp=delivery.received_at,
+            event_type=case,
+            source="example:matrix",
+            device_id="camera",
+        )
+        evidence = EvidenceObservation(
+            timestamp=delivery.received_at,
+            evidence_type="snapshot",
+            mime_type="image/jpeg",
+            source="example:matrix",
+            device_id="camera",
+        )
+        if case == "unsupported_result":
+            return {"claimed": True}
+        if case == "accepted_without_observation":
+            return HandlerResult(claimed=True)
+        if case == "accepted_event":
+            return HandlerResult(claimed=True, event=event)
+        if case == "accepted_evidence":
+            return HandlerResult(claimed=True, evidence=evidence)
+        if case == "ignored":
+            return HandlerResult(claimed=True, status=ReceiptStatus.IGNORED)
+        if case == "rejected":
+            return HandlerResult(claimed=True, status=ReceiptStatus.REJECTED)
+        if case == "unmatched":
+            return HandlerResult(claimed=True, status=ReceiptStatus.UNMATCHED)
+        if case == "unsupported_status":
+            return HandlerResult(claimed=True, status="unsupported")
+        if case == "wrong_observation":
+            return HandlerResult(claimed=True, event=object())
+        if case == "internal_event_observation":
+            return HandlerResult(claimed=True, event=InternalEventObservation(
+                timestamp=delivery.received_at,
+                event_type="contact",
+                event_state="active",
+                source="internal:observation",
+                device_id="camera",
+            ))
+        if case == "internal_evidence_observation":
+            return HandlerResult(claimed=True, evidence=InternalEvidenceObservation(
+                timestamp=delivery.received_at,
+                evidence_type="snapshot",
+                source="internal:observation",
+                mime_type="image/jpeg",
+                device_id="camera",
+            ))
+        if case == "both_observations":
+            return HandlerResult(claimed=True, event=event, evidence=evidence)
+        if case == "unclaimed_observation":
+            return HandlerResult(event=event)
+        if case == "ignored_with_event":
+            return HandlerResult(claimed=True, status=ReceiptStatus.IGNORED, event=event)
+        if case == "rejected_with_event":
+            return HandlerResult(claimed=True, status=ReceiptStatus.REJECTED, event=event)
+        if case == "unmatched_with_event":
+            return HandlerResult(claimed=True, status=ReceiptStatus.UNMATCHED, event=event)
+        return HandlerResult()
+    async def stop(self):
+        self.context.ingress.unregister("outcomes")
+    def status(self):
+        return PluginStatus(state=PluginState.READY)
+
+def create_plugin(context):
+    return Plugin(context)
+"""
+    )
+
+    config = EpisodeConfig(data_dir=str(tmp_path / "data"), episode_timeout=30)
+    repository = Repository(config)
+    await repository.initialize()
+    await repository.upsert_area(Area(id="hall", name="Hall"))
+    camera = Device(id="camera", name="Camera", device_type="camera", area_id="hall")
+    await repository.upsert_device(camera)
+    engine = EpisodeEngine(repository, EventBus(), timeout=30)
+    await engine.start()
+    engine_calls = {"event": 0, "evidence": 0}
+    ingest_event = engine.ingest_event
+    ingest_evidence = engine.ingest_evidence
+
+    async def count_event(*args, **kwargs):
+        engine_calls["event"] += 1
+        return await ingest_event(*args, **kwargs)
+
+    async def count_evidence(*args, **kwargs):
+        engine_calls["evidence"] += 1
+        return await ingest_evidence(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "ingest_event", count_event)
+    monkeypatch.setattr(engine, "ingest_evidence", count_evidence)
+
+    router = IngressRouter()
+    ingestion = IngestionService(config.data_dir, repository, engine, router)
+    dispatch = router.dispatch
+
+    async def verify_raw_first(envelope):
+        stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
+        stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
+        assert stored_receipt is not None
+        assert stored_receipt.status == ReceiptStatus.ACCEPTED
+        assert stored_receipt.artifact_id == envelope.artifact_id
+        assert stored_artifact is not None and stored_artifact.sealed
+        assert stored_artifact.sha256 == hashlib.sha256(payload).hexdigest()
+        assert Path(stored_artifact.file_path).read_bytes() == payload == envelope.payload
+        return await dispatch(envelope)
+
+    monkeypatch.setattr(router, "dispatch", verify_raw_first)
+    registrations = discover_external_plugins(
+        tmp_path / "plugins",
+        [ExternalPluginConfig(id="result-matrix")],
+    )
+    manager = PluginManager(
+        registrations,
+        PluginContext(
+            plugins_dir=tmp_path / "plugins",
+            configured_devices=(asdict(camera),),
+            raw_delivery_sink=RawPluginDeliveryStore(ingestion),
+            ingress_router=router,
+        ),
+    )
+    payload = case.encode()
+    try:
+        await manager.start()
+        outcome = await ingestion.accept(
+            IngressDelivery(
+                source="http:result-matrix",
+                transport="http",
+                received_at=datetime.now(tz=timezone.utc),
+                payload=payload,
+            )
+        )
+
+        receipt = await repository.get_ingestion_receipt(outcome.receipt.id)
+        artifact = await repository.get_raw_artifact(outcome.receipt.artifact_id)
+        assert receipt is not None
+        assert artifact is not None and artifact.sealed
+        assert receipt.artifact_id == artifact.id
+        assert receipt.status == expected_status
+        assert artifact.sha256 == hashlib.sha256(payload).hexdigest()
+        assert Path(artifact.file_path).read_bytes() == payload
+        assert engine_calls == {"event": expected_events, "evidence": expected_evidence}
+        assert len(await repository.list_events()) == expected_events
+        assert len(await repository.list_evidence()) == expected_evidence
+        assert len(await repository.list_episodes()) == expected_events
+        if malformed:
+            assert receipt.metadata["reason"] == "ingress_handler_failed"
+            diagnostic = receipt.metadata["ingress_handlers"][0]
+            assert diagnostic == {
+                "id": "external:result-matrix:outcomes",
+                "state": "malformed",
+                "error": "Malformed handler result.",
+            }
+            assert outcome.canonical_event is None
+            assert outcome.evidence is None
+        elif case == "nonmatch":
+            assert receipt.metadata["ingress_handlers"] == []
+        else:
+            assert outcome.dispatches[0].state in {"claimed", "observed"}
     finally:
         await manager.stop()
         await engine.stop()

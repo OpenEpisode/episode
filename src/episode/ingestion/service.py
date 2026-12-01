@@ -181,43 +181,46 @@ class IngestionService:
             if dispatch.result is not None and dispatch.result.claimed
         ]
 
-        diagnostic_metadata = {
-            **receipt.metadata,
-            "ingress_handlers": [
-                {
-                    "id": dispatch.handler_id,
-                    "state": dispatch.state,
-                    **({"error": dispatch.error} if dispatch.error else {}),
-                }
-                for dispatch in dispatches
-            ],
-        }
+        handler_diagnostics = [
+            {
+                "id": dispatch.handler_id,
+                "state": dispatch.state,
+                **({"error": dispatch.error} if dispatch.error else {}),
+            }
+            for dispatch in dispatches
+        ]
+        diagnostic_metadata = dict(receipt.metadata)
         if len(claims) > 1:
-            diagnostic_metadata["handler_conflict"] = [dispatch.handler_id for dispatch in claims]
             logger.error(
                 "Multiple ingress handlers claimed receipt %s: %s",
                 receipt.id,
                 ", ".join(dispatch.handler_id for dispatch in claims),
             )
 
-        claimed = claims[0] if len(claims) == 1 else None
+        dispatch_failed = any(
+            dispatch.state in {"failed", "timed_out", "malformed"} for dispatch in dispatches
+        )
+        claimed = claims[0] if len(claims) == 1 and not dispatch_failed else None
         handler_result = claimed.result if claimed else None
         status = handler_result.status if handler_result else receipt.status
         if len(claims) > 1:
             status = ReceiptStatus.REJECTED
-            diagnostic_metadata["reason"] = "multiple_ingress_handlers_claimed_delivery"
-        elif dispatches and any(
-            dispatch.state in {"failed", "timed_out"} for dispatch in dispatches
-        ):
+        elif dispatch_failed:
             status = ReceiptStatus.REJECTED
-            diagnostic_metadata["reason"] = "ingress_handler_failed"
         if handler_result:
             diagnostic_metadata.update(dict(handler_result.metadata))
             receipt.external_id = handler_result.external_id
+        diagnostic_metadata["ingress_handlers"] = handler_diagnostics
+        diagnostic_metadata.pop("handler_conflict", None)
+        if len(claims) > 1:
+            diagnostic_metadata["handler_conflict"] = [dispatch.handler_id for dispatch in claims]
+            diagnostic_metadata["reason"] = "multiple_ingress_handlers_claimed_delivery"
+        elif dispatch_failed:
+            diagnostic_metadata["reason"] = "ingress_handler_failed"
 
         canonical = None
         evidence = None
-        if handler_result and handler_result.event:
+        if handler_result and status is ReceiptStatus.ACCEPTED and handler_result.event:
             observation = handler_result.event
             diagnostic_metadata["interpretation_source"] = observation.source
             receipt.observed_at = observation.timestamp
@@ -259,7 +262,7 @@ class IngestionService:
                         canonical = None
                         status = ReceiptStatus.REJECTED
                         diagnostic_metadata["reason"] = "event_identity_conflict"
-        elif handler_result and handler_result.evidence:
+        elif handler_result and status is ReceiptStatus.ACCEPTED and handler_result.evidence:
             observation = handler_result.evidence
             receipt.observed_at = observation.timestamp
             device, device_id, area_id = await self._resolve_device(observation, delivery)

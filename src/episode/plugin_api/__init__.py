@@ -254,11 +254,12 @@ class HandlerResult:
     metadata: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.event is not None and self.evidence is not None:
-            raise ValueError("A handler result cannot contain both an Event and Evidence")
-        if not self.claimed and (self.event is not None or self.evidence is not None):
-            raise ValueError("A handler must claim a delivery before returning an observation")
-        object.__setattr__(self, "status", ReceiptStatus(self.status))
+        try:
+            status = ReceiptStatus(self.status)
+        except (TypeError, ValueError):
+            pass
+        else:
+            object.__setattr__(self, "status", status)
         object.__setattr__(self, "metadata", _mapping(self.metadata))
 
 

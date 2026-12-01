@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -176,6 +177,291 @@ async def test_draft_device_preserves_uploaded_file_without_creating_evidence(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("case", "expected_status", "expected_reason", "expected_engine_calls"),
+    [
+        ("accepted_without_observation", ReceiptStatus.ACCEPTED, None, (0, 0)),
+        ("accepted_event", ReceiptStatus.ACCEPTED, None, (1, 0)),
+        ("accepted_evidence", ReceiptStatus.ACCEPTED, None, (0, 1)),
+        ("ignored", ReceiptStatus.IGNORED, None, (0, 0)),
+        ("rejected", ReceiptStatus.REJECTED, None, (0, 0)),
+        ("unmatched", ReceiptStatus.UNMATCHED, None, (0, 0)),
+        ("nonmatch", ReceiptStatus.ACCEPTED, None, (0, 0)),
+        ("abstention", ReceiptStatus.ACCEPTED, None, (0, 0)),
+        ("unresolved_event", ReceiptStatus.UNMATCHED, "device_not_resolved", (0, 0)),
+        ("needs_setup_event", ReceiptStatus.UNMATCHED, "device_needs_setup", (0, 0)),
+    ],
+)
+async def test_handler_result_matrix_preserves_receipt_and_artifact(
+    tmp_path,
+    monkeypatch,
+    case,
+    expected_status,
+    expected_reason,
+    expected_engine_calls,
+):
+    _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    timestamp = datetime.now(tz=timezone.utc)
+    payload = f"exact raw bytes for {case}".encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    calls = {"event": 0, "evidence": 0}
+    observed_during_handler = []
+    if case == "needs_setup_event":
+        device = await repository.get_device("gate-camera")
+        device.setup_state = "needs_setup"
+        await repository.upsert_device(device)
+
+    ingest_event = engine.ingest_event
+    ingest_evidence = engine.ingest_evidence
+
+    async def count_event(*args, **kwargs):
+        calls["event"] += 1
+        return await ingest_event(*args, **kwargs)
+
+    async def count_evidence(*args, **kwargs):
+        calls["evidence"] += 1
+        return await ingest_evidence(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "ingest_event", count_event)
+    monkeypatch.setattr(engine, "ingest_evidence", count_evidence)
+
+    async def interpret(envelope):
+        stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
+        stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
+        assert stored_receipt is not None
+        assert stored_receipt.artifact_id == envelope.artifact_id
+        assert stored_receipt.status == ReceiptStatus.ACCEPTED
+        assert stored_artifact is not None and stored_artifact.sealed
+        assert stored_artifact.byte_size == len(payload)
+        assert stored_artifact.sha256 == digest == envelope.sha256
+        assert Path(stored_artifact.file_path).read_bytes() == payload == envelope.payload
+        observed_during_handler.append(stored_receipt.id)
+
+        if case in {"accepted_event", "unresolved_event", "needs_setup_event"}:
+            return IngressHandlerResult(
+                claimed=True,
+                event=EventObservation(
+                    timestamp=timestamp,
+                    event_type="motion_detection",
+                    event_state="active",
+                    source="test:result-matrix",
+                    device_id="missing-device" if case == "unresolved_event" else "gate-camera",
+                ),
+            )
+        if case == "accepted_evidence":
+            return IngressHandlerResult(
+                claimed=True,
+                evidence=EvidenceObservation(
+                    timestamp=timestamp,
+                    evidence_type="snapshot",
+                    source="test:result-matrix",
+                    mime_type="image/jpeg",
+                    device_id="gate-camera",
+                ),
+            )
+        if case == "ignored":
+            return IngressHandlerResult(claimed=True, status=ReceiptStatus.IGNORED)
+        if case == "rejected":
+            return IngressHandlerResult(claimed=True, status=ReceiptStatus.REJECTED)
+        if case == "unmatched":
+            return IngressHandlerResult(claimed=True, status=ReceiptStatus.UNMATCHED)
+        if case == "abstention":
+            return IngressHandlerResult()
+        return IngressHandlerResult(claimed=True)
+
+    dispatch = router.dispatch
+
+    async def verify_durable_before_dispatch(envelope):
+        stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
+        stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
+        assert stored_receipt is not None
+        assert stored_receipt.artifact_id == envelope.artifact_id
+        assert stored_receipt.status == ReceiptStatus.ACCEPTED
+        assert stored_artifact is not None and stored_artifact.sealed
+        assert stored_artifact.sha256 == digest
+        assert Path(stored_artifact.file_path).read_bytes() == payload
+        return await dispatch(envelope)
+
+    monkeypatch.setattr(router, "dispatch", verify_durable_before_dispatch)
+    router.register(
+        IngressHandlerRegistration(
+            id="result-matrix",
+            handler=interpret,
+            matcher=lambda _envelope: case != "nonmatch",
+        )
+    )
+    try:
+        outcome = await ingestion.accept(
+            IngressDelivery(
+                source="test:result-matrix",
+                transport="test",
+                received_at=timestamp,
+                payload=payload,
+            )
+        )
+
+        receipt = await repository.get_ingestion_receipt(outcome.receipt.id)
+        artifact = await repository.get_raw_artifact(outcome.receipt.artifact_id)
+        assert receipt is not None
+        assert artifact is not None and artifact.sealed
+        assert receipt.artifact_id == artifact.id
+        assert receipt.status == expected_status
+        assert artifact.sha256 == digest
+        assert Path(artifact.file_path).read_bytes() == payload
+        assert calls == {"event": expected_engine_calls[0], "evidence": expected_engine_calls[1]}
+        assert observed_during_handler == ([] if case == "nonmatch" else [receipt.id])
+        if expected_reason:
+            assert receipt.metadata["reason"] == expected_reason
+        else:
+            assert receipt.metadata.get("reason") is None
+
+        events = await repository.list_events()
+        evidence = await repository.list_evidence()
+        episodes = await repository.list_episodes()
+        assert len(events) == expected_engine_calls[0]
+        assert len(evidence) == expected_engine_calls[1]
+        assert len(episodes) == expected_engine_calls[0]
+        if events:
+            assert receipt.event_id == events[0].id
+        if evidence:
+            assert receipt.evidence_id == evidence[0].id
+    finally:
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unsupported_result",
+        "unsupported_status",
+        "wrong_event_type",
+        "wrong_evidence_type",
+        "both_observations",
+        "unclaimed_event",
+        "unclaimed_evidence",
+        "ignored_event",
+        "ignored_evidence",
+        "rejected_event",
+        "rejected_evidence",
+        "unmatched_event",
+        "unmatched_evidence",
+    ],
+)
+async def test_malformed_handler_result_matrix_is_blocked_after_raw_preservation(
+    tmp_path, monkeypatch, case
+):
+    _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    timestamp = datetime.now(tz=timezone.utc)
+    payload = f"malformed raw bytes for {case}".encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    engine_calls = {"event": 0, "evidence": 0}
+    ingest_event = engine.ingest_event
+    ingest_evidence = engine.ingest_evidence
+
+    async def count_event(*args, **kwargs):
+        engine_calls["event"] += 1
+        return await ingest_event(*args, **kwargs)
+
+    async def count_evidence(*args, **kwargs):
+        engine_calls["evidence"] += 1
+        return await ingest_evidence(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "ingest_event", count_event)
+    monkeypatch.setattr(engine, "ingest_evidence", count_evidence)
+
+    async def interpret(envelope):
+        stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
+        stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
+        assert stored_receipt is not None
+        assert stored_receipt.status == ReceiptStatus.ACCEPTED
+        assert stored_receipt.artifact_id == envelope.artifact_id
+        assert stored_artifact is not None and stored_artifact.sealed
+        assert stored_artifact.sha256 == digest == envelope.sha256
+        assert Path(stored_artifact.file_path).read_bytes() == payload == envelope.payload
+
+        event = EventObservation(
+            timestamp=timestamp,
+            event_type="motion_detection",
+            event_state="active",
+            source="test:malformed-matrix",
+            device_id="gate-camera",
+        )
+        evidence = EvidenceObservation(
+            timestamp=timestamp,
+            evidence_type="snapshot",
+            source="test:malformed-matrix",
+            mime_type="image/jpeg",
+            device_id="gate-camera",
+        )
+        if case == "unsupported_result":
+            return {"claimed": True}
+        if case == "unsupported_status":
+            return IngressHandlerResult(claimed=True, status="unsupported")
+        if case == "wrong_event_type":
+            return IngressHandlerResult(claimed=True, event=object())
+        if case == "wrong_evidence_type":
+            return IngressHandlerResult(claimed=True, evidence=object())
+        if case == "both_observations":
+            return IngressHandlerResult(claimed=True, event=event, evidence=evidence)
+        if case == "unclaimed_event":
+            return IngressHandlerResult(event=event)
+        if case == "unclaimed_evidence":
+            return IngressHandlerResult(evidence=evidence)
+
+        status_name, observation_name = case.split("_", maxsplit=1)
+        status = {
+            "ignored": ReceiptStatus.IGNORED,
+            "rejected": ReceiptStatus.REJECTED,
+            "unmatched": ReceiptStatus.UNMATCHED,
+        }[status_name]
+        return IngressHandlerResult(
+            claimed=True,
+            status=status,
+            event=event if observation_name == "event" else None,
+            evidence=evidence if observation_name == "evidence" else None,
+        )
+
+    router.register(IngressHandlerRegistration("malformed-matrix", interpret, lambda _item: True))
+    try:
+        outcome = await ingestion.accept(
+            IngressDelivery(
+                source="test:malformed-matrix",
+                transport="test",
+                received_at=timestamp,
+                payload=payload,
+            )
+        )
+
+        receipt = await repository.get_ingestion_receipt(outcome.receipt.id)
+        artifact = await repository.get_raw_artifact(outcome.receipt.artifact_id)
+        assert receipt is not None
+        assert artifact is not None and artifact.sealed
+        assert receipt.artifact_id == artifact.id
+        assert receipt.status == ReceiptStatus.REJECTED
+        assert receipt.metadata["reason"] == "ingress_handler_failed"
+        assert receipt.metadata["ingress_handlers"] == [
+            {
+                "id": "malformed-matrix",
+                "state": "malformed",
+                "error": "Malformed handler result.",
+            }
+        ]
+        assert artifact.sha256 == digest
+        assert Path(artifact.file_path).read_bytes() == payload
+        assert engine_calls == {"event": 0, "evidence": 0}
+        assert outcome.canonical_event is None
+        assert outcome.evidence is None
+        assert await repository.list_events() == []
+        assert await repository.list_evidence() == []
+        assert await repository.list_episodes() == []
+    finally:
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
 async def test_delivery_artifact_and_receipt_roll_back_together(tmp_path, monkeypatch):
     _config, repository, engine, _router, ingestion = await _pipeline(tmp_path)
 
@@ -294,7 +580,7 @@ async def test_router_isolates_malformed_result_and_self_cancellation():
     results = await router.dispatch(envelope)
 
     assert [(result.handler_id, result.state, result.error) for result in results] == [
-        ("malformed", "failed", "Handler failed."),
+        ("malformed", "malformed", "Malformed handler result."),
         ("cancelled", "failed", "Handler cancelled itself."),
     ]
     assert router.status("malformed")["failures"] == 1
@@ -336,6 +622,281 @@ async def test_multiple_handler_claims_are_rejected_without_ordering_side_effect
         assert await repository.list_events() == []
         artifact = await repository.get_raw_artifact(outcome.receipt.artifact_id)
         assert Path(artifact.file_path).read_bytes() == b"ambiguous payload"
+    finally:
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("handlers", "expected_status", "expected_reason", "expected_engine_calls"),
+    [
+        (("claim", "nonmatch"), ReceiptStatus.ACCEPTED, None, (1, 0)),
+        (("abstention", "claim"), ReceiptStatus.ACCEPTED, None, (1, 0)),
+        (("claim", "matcher_error"), ReceiptStatus.REJECTED, "ingress_handler_failed", (0, 0)),
+        (("handler_error", "claim"), ReceiptStatus.REJECTED, "ingress_handler_failed", (0, 0)),
+        (("claim", "handler_error"), ReceiptStatus.REJECTED, "ingress_handler_failed", (0, 0)),
+        (("timeout", "claim"), ReceiptStatus.REJECTED, "ingress_handler_failed", (0, 0)),
+        (("claim", "timeout"), ReceiptStatus.REJECTED, "ingress_handler_failed", (0, 0)),
+        (("malformed", "claim"), ReceiptStatus.REJECTED, "ingress_handler_failed", (0, 0)),
+        (("claim", "malformed"), ReceiptStatus.REJECTED, "ingress_handler_failed", (0, 0)),
+        (
+            ("handler_error", "handler_error"),
+            ReceiptStatus.REJECTED,
+            "ingress_handler_failed",
+            (0, 0),
+        ),
+        (
+            ("handler_error", "claim", "handler_error"),
+            ReceiptStatus.REJECTED,
+            "ingress_handler_failed",
+            (0, 0),
+        ),
+        (
+            ("matcher_error", "timeout", "malformed"),
+            ReceiptStatus.REJECTED,
+            "ingress_handler_failed",
+            (0, 0),
+        ),
+        (
+            ("claim", "matcher_error", "timeout", "malformed"),
+            ReceiptStatus.REJECTED,
+            "ingress_handler_failed",
+            (0, 0),
+        ),
+        (
+            ("evidence_claim", "handler_error", "handler_error"),
+            ReceiptStatus.REJECTED,
+            "ingress_handler_failed",
+            (0, 0),
+        ),
+        (
+            ("evidence_claim", "matcher_error", "timeout", "malformed"),
+            ReceiptStatus.REJECTED,
+            "ingress_handler_failed",
+            (0, 0),
+        ),
+        (
+            ("claim", "claim"),
+            ReceiptStatus.REJECTED,
+            "multiple_ingress_handlers_claimed_delivery",
+            (0, 0),
+        ),
+        (
+            ("handler_error", "claim", "claim"),
+            ReceiptStatus.REJECTED,
+            "multiple_ingress_handlers_claimed_delivery",
+            (0, 0),
+        ),
+        (
+            ("evidence_claim", "evidence_claim"),
+            ReceiptStatus.REJECTED,
+            "multiple_ingress_handlers_claimed_delivery",
+            (0, 0),
+        ),
+        (
+            ("handler_error", "evidence_claim", "evidence_claim", "timeout", "malformed"),
+            ReceiptStatus.REJECTED,
+            "multiple_ingress_handlers_claimed_delivery",
+            (0, 0),
+        ),
+    ],
+)
+async def test_ingress_precedence_blocks_observations_and_is_order_independent(
+    tmp_path,
+    monkeypatch,
+    handlers,
+    expected_status,
+    expected_reason,
+    expected_engine_calls,
+):
+    _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    timestamp = datetime.now(tz=timezone.utc)
+    payload = f"precedence payload {handlers!r}".encode()
+    digest = hashlib.sha256(payload).hexdigest()
+    engine_event_calls = []
+    engine_evidence_calls = []
+    completed = []
+    ingest_event = engine.ingest_event
+    ingest_evidence = engine.ingest_evidence
+
+    async def count_event(*args, **kwargs):
+        engine_event_calls.append(args[0])
+        return await ingest_event(*args, **kwargs)
+
+    async def count_evidence(*args, **kwargs):
+        engine_evidence_calls.append(args[0])
+        return await ingest_evidence(*args, **kwargs)
+
+    monkeypatch.setattr(engine, "ingest_event", count_event)
+    monkeypatch.setattr(engine, "ingest_evidence", count_evidence)
+
+    async def assert_durable(envelope):
+        stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
+        stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
+        assert stored_receipt is not None
+        assert stored_receipt.artifact_id == envelope.artifact_id
+        assert stored_artifact is not None and stored_artifact.sealed
+        assert stored_artifact.sha256 == digest == envelope.sha256
+        assert Path(stored_artifact.file_path).read_bytes() == payload == envelope.payload
+
+    dispatch = router.dispatch
+
+    async def verify_durable_before_dispatch(envelope):
+        await assert_durable(envelope)
+        return await dispatch(envelope)
+
+    monkeypatch.setattr(router, "dispatch", verify_durable_before_dispatch)
+
+    for index, kind in enumerate(handlers):
+        handler_id = f"{kind}-{index}"
+
+        def matcher(envelope, kind=kind, handler_id=handler_id):
+            if kind == "matcher_error":
+                assert envelope.sha256 == digest
+                completed.append(handler_id)
+                raise RuntimeError("private matcher details")
+            return kind != "nonmatch"
+
+        async def handle(envelope, kind=kind, index=index, handler_id=handler_id):
+            await assert_durable(envelope)
+            if kind != "timeout":
+                await asyncio.sleep(0.005 * (len(handlers) - index))
+            if kind == "handler_error":
+                completed.append(handler_id)
+                raise RuntimeError("private handler details")
+            if kind == "timeout":
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    completed.append(handler_id)
+            if kind == "malformed":
+                completed.append(handler_id)
+                return IngressHandlerResult(
+                    claimed=True,
+                    status=ReceiptStatus.REJECTED,
+                    event=EventObservation(
+                        timestamp=timestamp,
+                        event_type="motion_detection",
+                        event_state="active",
+                        source="test:precedence",
+                        device_id="gate-camera",
+                    ),
+                )
+            if kind == "abstention":
+                completed.append(handler_id)
+                return IngressHandlerResult()
+            if kind == "claim":
+                completed.append(handler_id)
+                return IngressHandlerResult(
+                    claimed=True,
+                    event=EventObservation(
+                        timestamp=timestamp,
+                        event_type="motion_detection",
+                        event_state="active",
+                        source="test:precedence",
+                        device_id="gate-camera",
+                    ),
+                )
+            if kind == "evidence_claim":
+                completed.append(handler_id)
+                return IngressHandlerResult(
+                    claimed=True,
+                    evidence=EvidenceObservation(
+                        timestamp=timestamp,
+                        evidence_type="snapshot",
+                        source="test:precedence",
+                        mime_type="image/jpeg",
+                        device_id="gate-camera",
+                    ),
+                )
+            return IngressHandlerResult(claimed=True)
+
+        router.register(
+            IngressHandlerRegistration(
+                id=handler_id,
+                handler=handle,
+                matcher=matcher,
+                timeout=0.05 if kind == "timeout" else 1.0,
+            )
+        )
+
+    try:
+        outcome = await ingestion.accept(
+            IngressDelivery(
+                source="test:precedence",
+                transport="test",
+                received_at=timestamp,
+                payload=payload,
+            )
+        )
+
+        receipt = await repository.get_ingestion_receipt(outcome.receipt.id)
+        artifact = await repository.get_raw_artifact(outcome.receipt.artifact_id)
+        assert receipt is not None
+        assert artifact is not None and artifact.sealed
+        assert receipt.artifact_id == artifact.id
+        assert artifact.sha256 == digest
+        assert Path(artifact.file_path).read_bytes() == payload
+        assert receipt.status == expected_status
+        if expected_reason:
+            assert receipt.metadata["reason"] == expected_reason
+        else:
+            assert receipt.metadata.get("reason") is None
+        assert (
+            len(engine_event_calls),
+            len(engine_evidence_calls),
+        ) == expected_engine_calls
+
+        diagnostics = {item["id"]: item for item in receipt.metadata["ingress_handlers"]}
+        claim_ids = [
+            f"{kind}-{index}"
+            for index, kind in enumerate(handlers)
+            if kind in {"claim", "evidence_claim"}
+        ]
+        if len(claim_ids) > 1:
+            assert receipt.metadata["handler_conflict"] == claim_ids
+        else:
+            assert "handler_conflict" not in receipt.metadata
+        for index, kind in enumerate(handlers):
+            handler_id = f"{kind}-{index}"
+            if kind == "matcher_error":
+                assert diagnostics[handler_id]["state"] == "failed"
+                assert diagnostics[handler_id]["error"] == "Matcher failed."
+            elif kind == "handler_error":
+                assert diagnostics[handler_id]["state"] == "failed"
+                assert diagnostics[handler_id]["error"] == "Handler failed."
+            elif kind == "timeout":
+                assert diagnostics[handler_id]["state"] == "timed_out"
+                assert diagnostics[handler_id]["error"] == "Handler timed out."
+            elif kind == "malformed":
+                assert diagnostics[handler_id]["state"] == "malformed"
+                assert diagnostics[handler_id]["error"] == "Malformed handler result."
+            elif kind == "claim":
+                assert diagnostics[handler_id]["state"] == "claimed"
+            elif kind == "evidence_claim":
+                assert diagnostics[handler_id]["state"] == "claimed"
+            elif kind == "abstention":
+                assert diagnostics[handler_id]["state"] == "observed"
+            else:
+                assert handler_id not in diagnostics
+        assert "private matcher details" not in str(receipt.metadata)
+        assert "private handler details" not in str(receipt.metadata)
+
+        events = await repository.list_events()
+        evidence = await repository.list_evidence()
+        episodes = await repository.list_episodes()
+        assert len(events) == expected_engine_calls[0]
+        assert len(evidence) == expected_engine_calls[1]
+        assert len(episodes) == sum(expected_engine_calls)
+        if expected_status is ReceiptStatus.REJECTED:
+            assert outcome.canonical_event is None
+            assert outcome.evidence is None
+        if len(completed) > 1 and not {"matcher_error", "timeout"}.intersection(handlers):
+            registered = [
+                f"{kind}-{index}" for index, kind in enumerate(handlers) if kind != "nonmatch"
+            ]
+            assert completed != registered
     finally:
         await engine.stop()
         await repository.close()
@@ -433,5 +994,55 @@ async def test_alarm_server_keeps_unclaimed_payload_without_an_event(tmp_path):
         assert Path(artifact.file_path).read_bytes() == b"unknown but preserved"
     finally:
         await plugin.stop()
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_alarm_server_http_acknowledges_preserved_rejected_receipt(tmp_path):
+    _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
+
+    async def reject(_envelope):
+        return IngressHandlerResult(claimed=True, status=ReceiptStatus.REJECTED)
+
+    router.register(IngressHandlerRegistration("reject-alarm", reject, lambda _item: True))
+    connector = HTTPIngressConnector(
+        "Alarm Server",
+        ingestion,
+        {"path": "/alarm"},
+        8080,
+        connector_type="alarm_server",
+    )
+    app = FastAPI()
+    connector.mount(app)
+
+    try:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.post("/alarm", content=b"preserved but rejected")
+
+        assert response.status_code == 200
+        response_body = response.json()
+        assert response_body["status"] == "ok"
+        assert set(response_body) == {"status", "receipt_id"}
+        receipt_id = response_body["receipt_id"]
+        assert receipt_id
+        receipt = await repository.get_ingestion_receipt(receipt_id)
+        assert receipt is not None
+        assert receipt.source == "http:alarm_server"
+        assert receipt.status == ReceiptStatus.REJECTED
+        matching_receipts = await repository.list_ingestion_receipts(
+            source="http:alarm_server",
+            status=ReceiptStatus.REJECTED,
+        )
+        assert [item.id for item in matching_receipts] == [receipt.id]
+        artifact = await repository.get_raw_artifact(receipt.artifact_id)
+        assert artifact is not None and artifact.sealed
+        assert Path(artifact.file_path).read_bytes() == b"preserved but rejected"
+        assert await repository.list_events() == []
+        assert await repository.list_evidence() == []
+        assert await repository.list_episodes() == []
+    finally:
+        await connector.stop()
         await engine.stop()
         await repository.close()
