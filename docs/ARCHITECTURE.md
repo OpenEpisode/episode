@@ -25,7 +25,7 @@ flowchart LR
     Participation --> Engine[Episode engine]
     Engine --> Bundle[Episode bundle]
     Engine --> Targets[Action target resolver]
-    Targets --> Action[Recording and future actions]
+    Targets --> Action[Recording and snapshot actions]
     Action --> Bundle
 ```
 
@@ -52,14 +52,16 @@ failures are isolated, and conflicting claims are rejected instead of being reso
 | Event | Canonical observation deduplicated across receipts | Core observation is stable |
 | Evidence | Snapshot, recording, or other incident material | Original bytes are stable |
 | Episode | Correlated interpretation of related activity | Evolves until sealed |
-| Annotation | Derived interpretation from a processing run | Append-only; planned |
-| Action Run | One policy-triggered operation and its result | Append-only; planned |
 
 An Event is not a connector message. ONVIF, ISAPI, and Alarm Server can each
 create a receipt for the same camera observation while sharing one canonical
 Event. Complementary observations, such as broad ONVIF motion followed by a
 vendor human classification, remain distinct Events in the same Episode. ONVIF
 is the primary standards-based path; vendor connectors add detail.
+
+General annotation, processing-run, and action-run persistence and APIs are not
+implemented. Any future derived result must be versioned, preserve provenance,
+and never overwrite original evidence or prior results.
 
 State transitions also have lifecycle meaning. Every active Event contributes a
 minimum deadline using the triggering Device's activity window. The Episode
@@ -336,9 +338,8 @@ Its `episode.created` handler only writes to a bounded in-memory queue; one
 worker creates a credential-free Episode/Event projection and performs a
 bounded HTTP request. Failures are logged without exposing the configured URL
 and cannot propagate into correlation or recording. It has no retries,
-delivery ledger, or recovery guarantee. Those semantics require the planned
-durable Action Run model, which may later replace this transport without moving
-notification policy into the Episode engine.
+delivery ledger, or recovery guarantee. Those guarantees are not provided by
+the current notification contract.
 
 Webhook settings live in the existing SQLite `system_settings` store and are
 managed under **System → Notifications**. SQLite is the only configuration
@@ -617,7 +618,7 @@ receipt, and derives the canonical key without changing the Event representation
 - Overlays and future AI output belong in annotations or derived artifacts.
 
 This is tamper-evident local storage, not a cryptographic chain of custody.
-Signed manifests and external timestamping are possible future extensions.
+This implementation does not provide signed manifests or external timestamping.
 
 ## Extension rules
 
@@ -660,9 +661,9 @@ fallback. They are limited to Devices actively recording that Episode and never
 expose camera credentials. A missing current view does not affect recording
 health.
 
-New AI, OCR, LPR, or recognition integrations should create versioned processing
-runs and append annotations. Reprocessing must never replace prior results or
-modify source evidence.
+The current public product has no processor or annotation API. Any future
+derived processing must preserve source evidence and provenance; it must not
+replace prior results or modify source evidence.
 
 ## Operational API projection
 
@@ -717,12 +718,13 @@ first-class fields without removing the underlying diagnostic metadata.
 - Episode-start webhook delivery is best effort and is not replayed after
   failure, overload, shutdown, or restart.
 - Authentication and safe Internet exposure are not implemented.
-- Annotation and processing-run persistence are planned, not yet public APIs.
+- Annotation, processing-run, and action-run persistence and APIs are not
+  implemented.
 - Capture resumes after an application or host restart while the persisted
   Episode remains mutable and its recording target can be reconstructed.
   Persisted `FINALIZING` Episodes are retried after recorder recovery. A
   restart may still create a capture gap or leave an unfinished fragment; these
   conditions remain explicit instead of being presented as continuous media.
 
-These are the next boundaries to extract; they are not reasons to expand
-connector-specific logic into the core.
+These are current constraints. Proposals are not supported behavior until they
+are implemented and verified.

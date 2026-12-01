@@ -29,7 +29,7 @@ came from, and keeps the whole incident portable.
 - **One incident, multiple camera views.** A doorbell, camera, sensor, or
   automation can start recording across the relevant Area.
 - **Evidence stays original.** Raw deliveries, snapshots, and recordings are
-  preserved and checksummed; overlays and future AI results remain derived.
+  preserved and checksummed; derived views never modify source material.
 - **Local and portable.** Data remains on your infrastructure, and every
   Episode has a self-contained directory, manifest, and journal.
 - **Standards first, vendor enhancements second.** ONVIF provides the primary

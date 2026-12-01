@@ -32,6 +32,12 @@ code and documentation disagree, identify which decision is current and update
 the stale side in the same change. A statement marked planned or future is not
 a supported feature or compatibility promise.
 
+## Planning and issue reporting
+
+Use the issue and feature templates as the entry point for new reports and
+requests. Keep source documentation focused on current behavior and contributor
+contracts, and clearly distinguish proposed behavior from supported behavior.
+
 ## Development setup
 
 Use the repository's default branch or the target branch named by the issue or
