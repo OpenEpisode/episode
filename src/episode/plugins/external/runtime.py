@@ -9,8 +9,8 @@ from hashlib import sha256
 
 from episode import plugin_api
 from episode.config import ExternalPluginConfig
-from episode.domain.models import ReceiptStatus as CoreReceiptStatus
 from episode.ingestion import models as ingress_models
+from episode.ingestion.models import MalformedIngressHandlerResultError
 from episode.ingestion.router import IngressHandlerRegistration
 from episode.media import CameraMedia, VideoMode, VideoSourceDescriptor
 from episode.plugins.external.manifest import ExternalPluginManifest
@@ -113,17 +113,24 @@ class _ExternalIngress:
         ) -> ingress_models.IngressHandlerResult:
             result = await registration.handler(_stored_delivery(envelope))
             if not isinstance(result, plugin_api.HandlerResult):
-                raise TypeError("Plugin handler must return episode.plugin_api.HandlerResult")
+                raise MalformedIngressHandlerResultError(
+                    "Plugin handler must return episode.plugin_api.HandlerResult"
+                )
             event = result.event
             evidence = result.evidence
+            status = (
+                result.status.value
+                if isinstance(result.status, plugin_api.ReceiptStatus)
+                else result.status
+            )
             return ingress_models.IngressHandlerResult(
                 claimed=result.claimed,
-                status=CoreReceiptStatus(result.status.value),
+                status=status,
                 event=(
                     ingress_models.EventObservation(
                         timestamp=event.timestamp,
                         event_type=event.event_type,
-                        event_state=event.event_state.value,
+                        event_state=getattr(event.event_state, "value", event.event_state),
                         source=event.source or f"plugin:{self._plugin_id}",
                         device_id=(
                             envelope.device_id if self._plugin_kind == "device" else event.device_id
@@ -133,8 +140,8 @@ class _ExternalIngress:
                         dedup_key=event.dedup_key,
                         metadata=event.metadata,
                     )
-                    if event
-                    else None
+                    if isinstance(event, plugin_api.EventObservation)
+                    else event
                 ),
                 evidence=(
                     ingress_models.EvidenceObservation(
@@ -152,8 +159,8 @@ class _ExternalIngress:
                         original_filename=evidence.original_filename,
                         metadata=evidence.metadata,
                     )
-                    if evidence
-                    else None
+                    if isinstance(evidence, plugin_api.EvidenceObservation)
+                    else evidence
                 ),
                 external_id=result.external_id,
                 metadata={"external_plugin": self._plugin_id, **dict(result.metadata)},

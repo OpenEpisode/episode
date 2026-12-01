@@ -187,6 +187,73 @@ an `unmatched` or `rejected` result returns its receipt-shaped outcome so the
 sender can retain the `receipt_id`. Failures that occur before preservation use
 the normal error envelope.
 
+## Receipts and raw deliveries
+
+Shared HTTP/FTP and plugin ingress preserve the exact delivery bytes, seal the
+Raw Artifact, and create its Receipt before dispatching handlers. The Receipt
+remains queryable regardless of whether a handler accepts, ignores, rejects, or
+cannot match the delivery. A status of `accepted` can also mean storage-only
+acceptance: no handler matched, every matching handler abstained, or a single
+claimed `accepted` result had no Event or Evidence. A valid abstention has no
+claim, uses the `accepted` status, and contains no observation.
+
+A claimed `ignored`, `rejected`, or `unmatched` result must not include an
+observation. An observation with a non-`accepted` status, an unsupported result
+or status, a wrong observation type, both Event and Evidence, or an observation
+without a claim is malformed. Malformed results count as dispatch failures and
+cannot produce canonical side effects.
+
+| Example | Receipt status | Interpretation |
+| --- | --- | --- |
+| No handler claims, all handlers abstain, or one claimed `accepted` result has no observation | `accepted` | Raw Artifact and Receipt only |
+| A handler claims a delivery it intentionally does not interpret | `ignored` | Raw Artifact and Receipt only |
+| A handler deliberately rejects a claimed delivery | `rejected` | Raw Artifact and Receipt only; malformed or failed dispatches use the aggregate reasons below |
+| A handler claims but marks it unmatched, or core Device resolution cannot accept an Event/Evidence | `unmatched` | Raw Artifact and Receipt only |
+| One claimed `accepted` result contains an Event or Evidence and resolves successfully | `accepted` | Existing canonicalization and Episode rules apply |
+
+Dispatch outcomes use this precedence, independent of registration and
+completion order:
+
+1. Two or more valid claims reject the Receipt with
+   `reason: "multiple_ingress_handlers_claimed_delivery"`. The Receipt metadata
+   includes the conflicting handler IDs in `handler_conflict`, even if another
+   handler also failed.
+2. With zero or one valid claim, any matcher exception, handler exception,
+   timeout, or malformed result rejects the Receipt with
+   `reason: "ingress_handler_failed"`. This blocks interpretation, even when
+   another handler returned a valid claim. A deliberate `ignored`, `rejected`,
+   or `unmatched` result is an outcome, not a dispatch failure.
+3. With one valid claim and no failures, the claimed status is used; only an
+   `accepted` observation is passed through Device resolution and the Episode
+   engine. Core resolution can itself change an accepted observation to
+   `unmatched`, for example when its Device is unknown, disabled, or still needs
+   setup.
+4. With no claims and no failures, the Receipt remains `accepted` and storage
+   only. A matcher nonmatch or handler abstention never vetoes another claim.
+
+`metadata.ingress_handlers` contains each dispatched handler ID, state, and
+optional safe diagnostic. States include `claimed`, `observed` (a valid
+abstention), `failed`, `timed_out`, and `malformed`; diagnostics use generic
+messages and do not expose exception text. Nonmatching handlers are not
+dispatched and do not appear in this list.
+
+Use the paged Receipt collection to locate a delivery, then read its full Receipt
+and download the original bytes using that Receipt's `artifact_id`:
+
+```http
+GET /api/v1/receipts?source=http:alarm-server&status=rejected&limit=100
+GET /api/v1/receipts/{receipt_id}
+GET /api/v1/receipts/{receipt_id}/artifact
+```
+
+The Receipt representation continues to include `status`, `artifact_id`,
+`has_artifact`, `transport`, `reason`, and metadata; these endpoint semantics do
+not change the API response shape. A handler failure remains distinguishable
+from an intentional rejection by `reason` and the per-handler diagnostics.
+Transport-level responses are separate: for example, the Event API has its own
+HTTP status and receipt response rules for malformed JSON and schema failures
+(see the [Event API guide](EVENT_API.md#raw-preservation-and-errors)).
+
 ## Evidence files, thumbnails, and availability
 
 Binary and media endpoints return their native content type. A successful

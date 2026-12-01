@@ -108,13 +108,45 @@ class EvidenceObservation:
 @dataclass(frozen=True)
 class IngressHandlerResult:
     claimed: bool = False
-    status: ReceiptStatus = ReceiptStatus.ACCEPTED
+    status: ReceiptStatus | str = ReceiptStatus.ACCEPTED
     event: EventObservation | None = None
     evidence: EvidenceObservation | None = None
     external_id: str | None = None
     metadata: Mapping[str, object] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        if self.event is not None and self.evidence is not None:
-            raise ValueError("An ingress handler result cannot contain both event and evidence")
+        try:
+            status = ReceiptStatus(self.status)
+        except (TypeError, ValueError):
+            pass
+        else:
+            object.__setattr__(self, "status", status)
         object.__setattr__(self, "metadata", _immutable_mapping(self.metadata))
+
+
+class MalformedIngressHandlerResultError(ValueError):
+    """Marks a plugin result that cannot be safely interpreted."""
+
+
+def is_valid_ingress_handler_result(result: object) -> bool:
+    """Check that a handler result follows the core ingress contract."""
+    if not isinstance(result, IngressHandlerResult):
+        return False
+    if not isinstance(result.claimed, bool):
+        return False
+    try:
+        status = ReceiptStatus(result.status)
+    except (TypeError, ValueError):
+        return False
+    if result.event is not None and not isinstance(result.event, EventObservation):
+        return False
+    if result.evidence is not None and not isinstance(result.evidence, EvidenceObservation):
+        return False
+    has_observation = result.event is not None or result.evidence is not None
+    if result.event is not None and result.evidence is not None:
+        return False
+    if not result.claimed and (has_observation or status is not ReceiptStatus.ACCEPTED):
+        return False
+    if result.claimed and status is not ReceiptStatus.ACCEPTED and has_observation:
+        return False
+    return True

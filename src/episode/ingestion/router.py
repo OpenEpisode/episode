@@ -6,7 +6,12 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from episode.ingestion.models import IngressHandlerResult, StoredIngressEnvelope
+from episode.ingestion.models import (
+    IngressHandlerResult,
+    MalformedIngressHandlerResultError,
+    StoredIngressEnvelope,
+    is_valid_ingress_handler_result,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -107,8 +112,14 @@ class IngressRouter:
                 registration.handler(envelope),
                 timeout=registration.timeout,
             )
-            if not isinstance(result, IngressHandlerResult):
-                raise TypeError("Ingress handler must return IngressHandlerResult")
+            if not is_valid_ingress_handler_result(result):
+                metrics.failures += 1
+                metrics.last_error = "Malformed handler result."
+                return IngressDispatchResult(
+                    handler_id=registration.id,
+                    state="malformed",
+                    error="Malformed handler result.",
+                )
         except TimeoutError:
             metrics.timeouts += 1
             metrics.last_error = "Handler timed out."
@@ -121,6 +132,14 @@ class IngressRouter:
                 handler_id=registration.id,
                 state="timed_out",
                 error="Handler timed out.",
+            )
+        except MalformedIngressHandlerResultError:
+            metrics.failures += 1
+            metrics.last_error = "Malformed handler result."
+            return IngressDispatchResult(
+                handler_id=registration.id,
+                state="malformed",
+                error="Malformed handler result.",
             )
         except asyncio.CancelledError:
             task = asyncio.current_task()
