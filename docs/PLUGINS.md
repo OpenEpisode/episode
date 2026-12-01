@@ -336,7 +336,10 @@ Episode classifies these results as malformed: a return value other than
 observation field, both observation fields set, an observation without a claim,
 or an observation paired with any status other than `accepted`. A malformed
 result is a dispatch failure, not a deliberate rejection. It cannot provide a
-valid claim or observation.
+valid claim or observation. The external-plugin boundary accepts only the public
+`episode.plugin_api.EventObservation` and `EvidenceObservation` classes; an
+internal or otherwise lookalike observation object is malformed even if it has
+the same fields.
 
 Receipt precedence does not depend on handler registration or completion order:
 

@@ -118,6 +118,14 @@ class _ExternalIngress:
                 )
             event = result.event
             evidence = result.evidence
+            if event is not None and not isinstance(event, plugin_api.EventObservation):
+                raise MalformedIngressHandlerResultError(
+                    "Plugin Event must be episode.plugin_api.EventObservation"
+                )
+            if evidence is not None and not isinstance(evidence, plugin_api.EvidenceObservation):
+                raise MalformedIngressHandlerResultError(
+                    "Plugin Evidence must be episode.plugin_api.EvidenceObservation"
+                )
             status = (
                 result.status.value
                 if isinstance(result.status, plugin_api.ReceiptStatus)

@@ -459,6 +459,8 @@ def create_plugin(context):
         ("unsupported_result", ReceiptStatus.REJECTED, 0, 0, True),
         ("unsupported_status", ReceiptStatus.REJECTED, 0, 0, True),
         ("wrong_observation", ReceiptStatus.REJECTED, 0, 0, True),
+        ("internal_event_observation", ReceiptStatus.REJECTED, 0, 0, True),
+        ("internal_evidence_observation", ReceiptStatus.REJECTED, 0, 0, True),
         ("both_observations", ReceiptStatus.REJECTED, 0, 0, True),
         ("unclaimed_observation", ReceiptStatus.REJECTED, 0, 0, True),
         ("ignored_with_event", ReceiptStatus.REJECTED, 0, 0, True),
@@ -494,6 +496,10 @@ async def test_external_ingress_result_matrix_is_enforced_at_facade(
         """from episode.plugin_api import (
     EventObservation, EvidenceObservation, HandlerRegistration, HandlerResult,
     PluginState, PluginStatus, ReceiptStatus,
+)
+from episode.ingestion.models import (
+    EventObservation as InternalEventObservation,
+    EvidenceObservation as InternalEvidenceObservation,
 )
 
 class Plugin:
@@ -538,6 +544,22 @@ class Plugin:
             return HandlerResult(claimed=True, status="unsupported")
         if case == "wrong_observation":
             return HandlerResult(claimed=True, event=object())
+        if case == "internal_event_observation":
+            return HandlerResult(claimed=True, event=InternalEventObservation(
+                timestamp=delivery.received_at,
+                event_type="contact",
+                event_state="active",
+                source="internal:observation",
+                device_id="camera",
+            ))
+        if case == "internal_evidence_observation":
+            return HandlerResult(claimed=True, evidence=InternalEvidenceObservation(
+                timestamp=delivery.received_at,
+                evidence_type="snapshot",
+                source="internal:observation",
+                mime_type="image/jpeg",
+                device_id="camera",
+            ))
         if case == "both_observations":
             return HandlerResult(claimed=True, event=event, evidence=evidence)
         if case == "unclaimed_observation":
@@ -584,6 +606,20 @@ def create_plugin(context):
 
     router = IngressRouter()
     ingestion = IngestionService(config.data_dir, repository, engine, router)
+    dispatch = router.dispatch
+
+    async def verify_raw_first(envelope):
+        stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
+        stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
+        assert stored_receipt is not None
+        assert stored_receipt.status == ReceiptStatus.ACCEPTED
+        assert stored_receipt.artifact_id == envelope.artifact_id
+        assert stored_artifact is not None and stored_artifact.sealed
+        assert stored_artifact.sha256 == hashlib.sha256(payload).hexdigest()
+        assert Path(stored_artifact.file_path).read_bytes() == payload == envelope.payload
+        return await dispatch(envelope)
+
+    monkeypatch.setattr(router, "dispatch", verify_raw_first)
     registrations = discover_external_plugins(
         tmp_path / "plugins",
         [ExternalPluginConfig(id="result-matrix")],

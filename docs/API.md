@@ -237,22 +237,30 @@ abstention), `failed`, `timed_out`, and `malformed`; diagnostics use generic
 messages and do not expose exception text. Nonmatching handlers are not
 dispatched and do not appear in this list.
 
-Use the paged Receipt collection to locate a delivery, then read its full Receipt
-and download the original bytes using that Receipt's `artifact_id`:
+Use the paged Receipt collection to locate a delivery. For the built-in Hikvision
+Alarm Server connector, the stored source is `http:alarm_server`:
 
 ```http
-GET /api/v1/receipts?source=http:alarm-server&status=rejected&limit=100
+GET /api/v1/receipts?source=http:alarm_server&status=rejected&limit=100
 GET /api/v1/receipts/{receipt_id}
 GET /api/v1/receipts/{receipt_id}/artifact
 ```
+
+The artifact download route takes the `receipt_id`, not the Receipt's
+`artifact_id`; the latter remains available as the Raw Artifact identity in the
+Receipt representation.
 
 The Receipt representation continues to include `status`, `artifact_id`,
 `has_artifact`, `transport`, `reason`, and metadata; these endpoint semantics do
 not change the API response shape. A handler failure remains distinguishable
 from an intentional rejection by `reason` and the per-handler diagnostics.
-Transport-level responses are separate: for example, the Event API has its own
-HTTP status and receipt response rules for malformed JSON and schema failures
-(see the [Event API guide](EVENT_API.md#raw-preservation-and-errors)).
+Transport-level acknowledgements are separate from interpretation status. The
+Alarm Server HTTP endpoint returns HTTP `200` with `{"status":"ok","receipt_id":"..."}`
+after preserving the delivery, even when that Receipt is later `rejected`,
+`ignored`, or `unmatched`; `ok` acknowledges preservation, not successful
+interpretation. Inspect the persisted Receipt to determine its outcome. The Event
+API has its own HTTP status and receipt response rules for malformed JSON and
+schema failures (see the [Event API guide](EVENT_API.md#raw-preservation-and-errors)).
 
 ## Evidence files, thumbnails, and availability
 
