@@ -300,6 +300,44 @@ cooperation: suppressing cancellation can delay dispatch and is unsupported.
 Keep matchers fast and nonblocking; synchronous plugin code cannot be preempted
 by these asynchronous timeouts.
 
+### Reserved provenance fields and collision policy
+
+Core-owned routing and provenance fields identify which plugin produced a
+delivery and which Device it belongs to. Plugins can never override them:
+
+- Reserved delivery metadata keys: `plugin_id`, `device_id`, `area_id`,
+  `source`, `transport`, `external_plugin`, plus the `vendor`,
+  `vendor_conflicts`, and `provenance_rejected_keys` namespace keys. Only
+  *top-level* keys carry authority: core never descends into a caller value to
+  resolve routing, Device, or provenance identity, so a reserved key nested
+  inside caller data is inert. The namespace keys are themselves reserved, so
+  callers cannot write into the audit or vendor blocks.
+- `area_id` is reserved but is not copied into delivery metadata: Area identity
+  travels as a first-class delivery, envelope, and Receipt field.
+- Delivery admission: if delivery metadata sets a reserved key, the core value
+  stays authoritative and the rejected caller value is preserved verbatim under
+  `vendor_conflicts.<key>`, flagged with `provenance_rejected_keys`, so the
+  original input remains auditable. The delivery is never silently dropped.
+- Handler results: a `HandlerResult.metadata` that sets a reserved key, an
+  Event/Evidence `metadata` that sets an identity key (`plugin_id`, `device_id`,
+  `area_id`, `external_plugin`, namespace keys), or an Event/Evidence `source`
+  inside another plugin's `plugin:<id>` namespace is rejected as malformed. The
+  stored envelope remains preserved and the Receipt records the rejection. The
+  `plugin:` namespace test is whitespace- and case-insensitive, so
+  `Plugin:other` and ` plugin:other` are rejected too; a plugin may state its
+  own `plugin:<id>` identity or any non-namespaced vendor label such as
+  `acme:tripwire`, which is presentation only.
+- Matcher authority comes from the plugin's registration and its assigned
+  Devices; vendor metadata is never consulted for routing or matching.
+- Vendor metadata belongs in the explicit untrusted `vendor` namespace and is
+  stored nested under `vendor.<plugin_id>`, so one plugin cannot write into
+  another plugin's vendor block. A plugin may interpret its own vendor block;
+  nothing in core reads it for routing, matching, or provenance projection.
+- Receipt and Event projection identity fields (`plugin_id`, `external_plugin`,
+  `device_id`, `area_id`, `source`, `transport`) are core-owned; the canonical
+  source label shown to users may be a vendor label such as `acme:tripwire`,
+  but it never carries authority.
+
 ### Handler outcomes and Receipt diagnostics
 
 A matcher returning `False` is a normal nonmatch. A handler can also abstain by
