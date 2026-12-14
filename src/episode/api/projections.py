@@ -56,12 +56,30 @@ def _claimed_handler(metadata: object, handler_id: str) -> bool:
     if not isinstance(metadata, dict):
         return False
     handlers = metadata.get("ingress_handlers", [])
+    if not isinstance(handlers, list):
+        return False
     return any(
         isinstance(handler, dict)
         and handler.get("id") == handler_id
         and handler.get("state") == "claimed"
         for handler in handlers
     )
+
+
+def _external_plugin_from_handler(handler_id: object) -> str | None:
+    """Recover an external plugin ID from core-owned Event provenance.
+
+    External runtime registrations use ``external:<plugin_id>:<handler_id>``.
+    The Event stores that registration ID independently of Receipt diagnostics,
+    which may contain older caller-controlled metadata or may be incomplete
+    after an interrupted Receipt update.
+    """
+    if not isinstance(handler_id, str):
+        return None
+    parts = handler_id.split(":", 2)
+    if len(parts) != 3 or parts[0] != "external" or not parts[1] or not parts[2]:
+        return None
+    return parts[1]
 
 
 def _fallback_name(identifier: str) -> str:
@@ -87,29 +105,44 @@ def event_origins(
     catalog = integrations or []
     by_id = {str(item.get("id")): item for item in catalog if item.get("id")}
     by_type = {str(item.get("type")): item for item in catalog if item.get("type")}
-    event_receipt_handler = str((event_metadata or {}).get("ingress_handler") or "")
+    event_handler_id = (event_metadata or {}).get("ingress_handler")
+    event_plugin_id = _external_plugin_from_handler(event_handler_id)
     receipt_data = [_item_data(receipt) for receipt in receipts]
 
     origins: list[dict[str, str]] = []
     for source in sources:
-        matching = [item for item in receipt_data if _receipt_source(item) == source]
-        if source == event_source:
-            # The canonical handler identifies its receipt even when an older plugin
-            # delivery only stored a generic plugin:* source.
-            for item in receipt_data:
-                metadata = item.get("metadata", {})
-                if isinstance(metadata, dict) and metadata.get("interpretation_source") == source:
-                    matching.insert(0, item)
-            if not matching and event_receipt_handler:
-                matching = [
+        plugin_id = event_plugin_id if source == event_source else None
+        if not plugin_id:
+            matching = [item for item in receipt_data if _receipt_source(item) == source]
+            if source == event_source:
+                # Built-in handlers can identify their Receipt even when it
+                # only stored a generic plugin:* source.
+                handler_matching = [
                     item
                     for item in receipt_data
-                    if _claimed_handler(item.get("metadata", {}), event_receipt_handler)
+                    if isinstance(event_handler_id, str)
+                    and event_handler_id
+                    and _claimed_handler(item.get("metadata", {}), event_handler_id)
                 ]
+                handler_source_matching = [
+                    item for item in handler_matching if _receipt_source(item) == source
+                ]
+                interpretation_matching = [
+                    item
+                    for item in receipt_data
+                    if isinstance(item.get("metadata"), dict)
+                    and item["metadata"].get("interpretation_source") == source
+                ]
+                matching = (
+                    handler_source_matching
+                    or handler_matching
+                    or interpretation_matching
+                    or matching
+                )
 
-        metadata = matching[0].get("metadata", {}) if matching else {}
-        metadata = metadata if isinstance(metadata, dict) else {}
-        plugin_id = metadata.get("plugin_id")
+            metadata = matching[0].get("metadata", {}) if matching else {}
+            if isinstance(metadata, dict):
+                plugin_id = metadata.get("plugin_id")
         if not plugin_id and source.startswith("plugin:"):
             plugin_id = source.removeprefix("plugin:")
 

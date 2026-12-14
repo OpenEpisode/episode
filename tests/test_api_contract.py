@@ -63,6 +63,67 @@ def test_event_origins_present_one_named_plugin_instead_of_its_delivery_alias():
     ]
 
 
+def test_event_origins_prefer_core_handler_provenance_over_historical_receipt_metadata():
+    receipts = [
+        SimpleNamespace(
+            source="http:shared",
+            metadata={
+                "transport": "http",
+                "external_plugin": "plugin-wrong",
+                "ingress_handlers": [{"id": "external:plugin-wrong:events", "state": "claimed"}],
+                "interpretation_source": "vendor:motion",
+            },
+        )
+    ]
+
+    sources, origins = event_origins(
+        "vendor:motion",
+        receipts,
+        [{"id": "plugin-real", "name": "Real Plugin", "type": "test"}],
+        {"ingress_handler": "external:plugin-real:events:with-suffix"},
+    )
+
+    assert sources == ["vendor:motion"]
+    assert origins == [
+        {
+            "kind": "plugin",
+            "id": "plugin-real",
+            "name": "Real Plugin",
+            "source": "vendor:motion",
+        }
+    ]
+
+
+def test_event_origins_do_not_treat_receipt_external_plugin_as_registered_interpreter():
+    receipts = [
+        SimpleNamespace(
+            source="http:shared",
+            metadata={
+                "transport": "http",
+                "external_plugin": "plugin-unknown",
+                "interpretation_source": "vendor:motion",
+            },
+        )
+    ]
+
+    sources, origins = event_origins(
+        "vendor:motion",
+        receipts,
+        [{"id": "plugin-unknown", "name": "Unknown Plugin", "type": "test"}],
+        {},
+    )
+
+    assert sources == ["vendor:motion"]
+    assert origins == [
+        {
+            "kind": "external",
+            "id": "vendor:motion",
+            "name": "Vendor Motion",
+            "source": "vendor:motion",
+        }
+    ]
+
+
 def test_public_api_has_no_duplicate_routes_and_keeps_expected_surface():
     app = create_api(object())
     route_keys = [
