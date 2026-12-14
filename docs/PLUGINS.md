@@ -305,19 +305,17 @@ by these asynchronous timeouts.
 Core-owned routing and provenance fields identify which plugin produced a
 delivery and which Device it belongs to. Plugins can never override them:
 
-- Reserved delivery metadata keys: `plugin_id`, `device_id`, `area_id`,
-  `source`, `transport`, `external_plugin`, plus the `vendor`,
-  `vendor_conflicts`, and `provenance_rejected_keys` namespace keys. Only
-  *top-level* keys carry authority: core never descends into a caller value to
-  resolve routing, Device, or provenance identity, so a reserved key nested
-  inside caller data is inert. The namespace keys are themselves reserved, so
-  callers cannot write into the audit or vendor blocks.
+- The core reserves `plugin_id`, `device_id`, `area_id`, `source`, `transport`,
+  `external_plugin`, `vendor`, `vendor_conflicts`, and
+  `provenance_rejected_keys`. Only *top-level* keys carry authority. A reserved
+  key nested inside caller data is inert. Delivery metadata accepts `vendor`
+  as input to the namespace described below.
 - `area_id` is reserved but is not copied into delivery metadata: Area identity
   travels as a first-class delivery, envelope, and Receipt field.
-- Delivery admission: if delivery metadata sets a reserved key, the core value
-  stays authoritative and the rejected caller value is preserved verbatim under
-  `vendor_conflicts.<key>`, flagged with `provenance_rejected_keys`, so the
-  original input remains auditable. The delivery is never silently dropped.
+- At delivery admission, the core keeps its own values for conflicting keys.
+  Episode preserves the rejected caller values verbatim under
+  `vendor_conflicts.<key>` and lists the keys in `provenance_rejected_keys` so
+  the original input remains auditable.
 - Handler results: a `HandlerResult.metadata` that sets a reserved key, an
   Event/Evidence `metadata` that sets an identity key (`plugin_id`, `device_id`,
   `area_id`, `external_plugin`, namespace keys), or an Event/Evidence `source`
@@ -329,14 +327,16 @@ delivery and which Device it belongs to. Plugins can never override them:
   `acme:tripwire`, which is presentation only.
 - Matcher authority comes from the plugin's registration and its assigned
   Devices; vendor metadata is never consulted for routing or matching.
-- Vendor metadata belongs in the explicit untrusted `vendor` namespace and is
-  stored nested under `vendor.<plugin_id>`, so one plugin cannot write into
-  another plugin's vendor block. A plugin may interpret its own vendor block;
-  nothing in core reads it for routing, matching, or provenance projection.
-- Receipt and Event projection identity fields (`plugin_id`, `external_plugin`,
-  `device_id`, `area_id`, `source`, `transport`) are core-owned; the canonical
-  source label shown to users may be a vendor label such as `acme:tripwire`,
-  but it never carries authority.
+- A plugin can supply untrusted vendor metadata in `RawDelivery.metadata["vendor"]`.
+  Episode stores it once under `vendor.<registered_plugin_id>` without a conflict
+  record. Core routing, matching, and provenance projection use core-owned fields.
+- Receipt `metadata.plugin_id` identifies the Device plugin that submitted a
+  delivery, when applicable. Receipt `metadata.external_plugin` identifies the
+  registered external plugin when its claim is selected. The canonical Event
+  stores the selected registration in `metadata.ingress_handler`. The public
+  Event origin uses that registration to identify the interpreting plugin and
+  retains a vendor label such as `acme:tripwire` as its `source`. See the
+  [REST API guide](API.md#receipts-and-raw-deliveries).
 
 ### Handler outcomes and Receipt diagnostics
 

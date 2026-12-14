@@ -24,8 +24,9 @@ Routing and matching only ever read *top-level* core-owned keys. That is the
 whole authority surface: a reserved key nested inside a caller value (for
 example ``{"payload": {"plugin_id": "victim"}}``) is inert data, because no
 core code path descends into caller metadata to resolve routing, Device, or
-provenance identity. The namespace container keys are themselves reserved, so
-callers cannot smuggle values into the audit or vendor blocks either.
+provenance identity. Core owns the vendor and audit containers. At delivery
+admission, callers can supply a top-level ``vendor`` value and the core
+stores it under the authoritative plugin ID.
 
 Vendor metadata belongs in the explicit untrusted ``vendor`` namespace, nested
 per plugin under ``vendor.<plugin_id>`` so one plugin cannot overwrite another
@@ -103,16 +104,18 @@ def merge_delivery_metadata(
     """Build authoritative delivery metadata under the separate policy.
 
     Core-owned ``plugin_id``/``device_id`` are always authoritative. Reserved
-    keys supplied by the caller are rejected: their original values are nested
-    verbatim under ``vendor_conflicts.<key>`` so the input stays auditable,
-    and the rejection is flagged with ``provenance_rejected_keys``.
+    keys supplied by the caller are rejected, with ``vendor`` as the supported
+    caller metadata exception. Other rejected values are nested verbatim under
+    ``vendor_conflicts.<key>`` so the input stays auditable, and the rejection
+    is flagged with ``provenance_rejected_keys``.
 
     Caller ``vendor`` metadata is kept, nested under ``vendor.<plugin_id>``.
     ``area_id`` is deliberately not copied here: the core carries Area identity
     as a first-class delivery/envelope field, and the key stays reserved so a
     caller cannot invent one.
     """
-    conflicts = detect_collisions(metadata)
+    # Delivery admission accepts ``vendor`` as input to the plugin namespace.
+    conflicts = detect_collisions(metadata, RESERVED_METADATA_KEYS - {VENDOR_NAMESPACE})
     merged: dict[str, object] = {
         key: value for key, value in metadata.items() if key not in RESERVED_METADATA_KEYS
     }
@@ -125,8 +128,8 @@ def merge_delivery_metadata(
         )
         merged[CONFLICT_NAMESPACE] = {key: metadata[key] for key in conflicts}
         merged[REJECTED_KEYS_MARKER] = list(conflicts)
-    caller_vendor = metadata.get(VENDOR_NAMESPACE)
-    if caller_vendor is not None:
+    if VENDOR_NAMESPACE in metadata:
+        caller_vendor = metadata[VENDOR_NAMESPACE]
         merged[VENDOR_NAMESPACE] = {
             plugin_id: dict(caller_vendor) if isinstance(caller_vendor, Mapping) else caller_vendor
         }

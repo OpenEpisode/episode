@@ -7,15 +7,22 @@ the original input stays preserved for audit.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import httpx
 import pytest
 
 from episode import plugin_api
+from episode.api.context import ApiContext
 from episode.api.projections import public_receipt, semantic_receipt_sources
+from episode.api.routes import create_api
 from episode.domain.models import Device, IngestionReceipt
-from episode.ingestion.models import MalformedIngressHandlerResultError, StoredIngressEnvelope
+from episode.ingestion.models import (
+    IngressDelivery,
+    MalformedIngressHandlerResultError,
+    StoredIngressEnvelope,
+)
 from episode.ingestion.router import IngressHandlerRegistration
 from episode.plugins.deliveries import RawPluginDeliveryStore
 from episode.plugins.external.runtime import _ExternalIngress
@@ -142,7 +149,15 @@ async def test_forged_plugin_id_cannot_redirect_interpretation(tmp_path):
         def watch(plugin_id: str):
             async def handler(envelope):
                 seen.append(plugin_id)
-                return plugin_api.HandlerResult(claimed=False)
+                return plugin_api.HandlerResult(
+                    claimed=True,
+                    event=plugin_api.EventObservation(
+                        timestamp=_now(),
+                        event_type="motion",
+                        source="acme:tripwire",
+                        device_id="cam-1",
+                    ),
+                )
 
             return handler
 
@@ -153,15 +168,16 @@ async def test_forged_plugin_id_cannot_redirect_interpretation(tmp_path):
                 )
             )
 
-        # Plugin B forges plugin_id="plugin-a" in its delivery metadata.
-        await sink(
-            RawPluginDelivery(
-                plugin_id="plugin-b",
+        await ingress_b.submit(
+            plugin_api.RawDelivery(
                 device_id="cam-2",
-                area_id="area-1",
                 received_at=_now(),
                 payload=b"forged",
-                metadata={"plugin_id": "plugin-a"},
+                metadata={
+                    "plugin_id": "plugin-a",
+                    "device_id": "cam-1",
+                    "vendor": {"model": "acme-x"},
+                },
             )
         )
 
@@ -171,15 +187,203 @@ async def test_forged_plugin_id_cannot_redirect_interpretation(tmp_path):
         receipts = await repo.list_ingestion_receipts()
         assert len(receipts) == 1
         receipt = receipts[0]
+        assert receipt.status.value == "accepted"
         assert receipt.metadata["plugin_id"] == "plugin-b"
         assert receipt.device_id == "cam-2"
-        assert receipt.metadata["vendor_conflicts"] == {"plugin_id": "plugin-a"}
+        assert receipt.metadata["vendor_conflicts"] == {
+            "plugin_id": "plugin-a",
+            "device_id": "cam-1",
+        }
+        assert receipt.metadata["provenance_rejected_keys"] == ["device_id", "plugin_id"]
+        assert receipt.metadata["vendor"] == {"plugin-b": {"model": "acme-x"}}
+        assert receipt.metadata["external_plugin"] == "plugin-b"
         public = public_receipt(receipt)
         assert public.device_id == "cam-2"
         assert public.metadata["plugin_id"] == "plugin-b"
-        # The forged claim never becomes an Event identity.
         events = await repo.list_events()
-        assert events == []
+        assert len(events) == 1
+        event = events[0]
+        assert event.device_id == "cam-2"
+        assert event.area_id == "area-1"
+        assert receipt.event_id == event.id
+        projected = await ApiContext(repo).public_event(
+            event,
+            integrations=[{"id": "plugin-b", "name": "Plugin B", "type": "test"}],
+        )
+        assert projected.sources == ["acme:tripwire"]
+        assert [origin.model_dump() for origin in projected.origins] == [
+            {
+                "kind": "plugin",
+                "id": "plugin-b",
+                "name": "Plugin B",
+                "source": "acme:tripwire",
+            }
+        ]
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("duplicate_sorts_first", [False, True])
+async def test_shared_ingress_event_projection_uses_registered_plugin_identity(
+    tmp_path, duplicate_sorts_first
+):
+    """An accepted Event keeps its origin when a duplicate shares its vendor label."""
+    _config, repo, engine, router, ingestion = await _pipeline(tmp_path)
+    try:
+        context = _context(router, RawPluginDeliveryStore(ingestion))
+
+        async def handler(envelope):
+            return plugin_api.HandlerResult(
+                claimed=True,
+                event=plugin_api.EventObservation(
+                    timestamp=_now(),
+                    event_type="motion",
+                    source="vendor:motion",
+                    device_id="cam-1",
+                    dedup_key="shared-motion",
+                ),
+            )
+
+        plugins = ("plugin-shared", "plugin-other")
+        for plugin_id in plugins:
+            ingress = _ExternalIngress(plugin_id, "ingress", context, ())
+            ingress.register(
+                plugin_api.HandlerRegistration(
+                    id="events",
+                    matcher=lambda delivery, source=f"http:{plugin_id}": delivery.source == source,
+                    handler=handler,
+                )
+            )
+
+        for offset, plugin_id in enumerate(plugins):
+            received_at = _now() + timedelta(seconds=offset)
+            if duplicate_sorts_first and plugin_id == "plugin-other":
+                received_at = _now() - timedelta(seconds=1)
+            outcome = await ingestion.accept(
+                IngressDelivery(
+                    source=f"http:{plugin_id}",
+                    transport="http",
+                    received_at=received_at,
+                    payload=b"shared event",
+                )
+            )
+            assert outcome.canonical_event is not None
+
+        events = await repo.list_events()
+        assert len(events) == 1
+        event = events[0]
+        receipts = await repo.list_ingestion_receipts(event_id=event.id)
+        assert [receipt.status.value for receipt in receipts] == ["accepted", "accepted"]
+        expected_receipt_order = (
+            ["plugin-other", "plugin-shared"] if duplicate_sorts_first else list(plugins)
+        )
+        assert [receipt.metadata["external_plugin"] for receipt in receipts] == (
+            expected_receipt_order
+        )
+
+        transport = httpx.ASGITransport(app=create_api(repo))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/api/v1/events/{event.id}")
+        assert response.status_code == 200
+        projected = response.json()
+        assert projected["sources"] == ["vendor:motion"]
+        assert projected["origins"] == [
+            {
+                "kind": "plugin",
+                "id": "plugin-shared",
+                "name": "Plugin Shared",
+                "source": "vendor:motion",
+            }
+        ]
+    finally:
+        await engine.stop()
+        await repo.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupted_receipt_update_keeps_original_event_interpreter(tmp_path, monkeypatch):
+    """An incomplete original Receipt cannot make a duplicate claim the Event."""
+    _config, repo, engine, router, ingestion = await _pipeline(tmp_path)
+    try:
+        context = _context(router, RawPluginDeliveryStore(ingestion))
+
+        async def handler(envelope):
+            return plugin_api.HandlerResult(
+                claimed=True,
+                event=plugin_api.EventObservation(
+                    timestamp=_now(),
+                    event_type="motion",
+                    source="vendor:motion",
+                    device_id="cam-1",
+                    dedup_key="interrupted-shared-motion",
+                ),
+            )
+
+        for plugin_id in ("plugin-original", "plugin-duplicate"):
+            ingress = _ExternalIngress(plugin_id, "ingress", context, ())
+            ingress.register(
+                plugin_api.HandlerRegistration(
+                    id="events",
+                    matcher=lambda delivery, source=f"http:{plugin_id}": delivery.source == source,
+                    handler=handler,
+                )
+            )
+
+        async def interrupt_receipt_update(*args, **kwargs):
+            raise RuntimeError("simulated Receipt update interruption")
+
+        with monkeypatch.context() as receipt_patch:
+            receipt_patch.setattr(repo, "update_ingestion_receipt", interrupt_receipt_update)
+            with pytest.raises(RuntimeError, match="Receipt update interruption"):
+                await ingestion.accept(
+                    IngressDelivery(
+                        source="http:plugin-original",
+                        transport="http",
+                        received_at=_now(),
+                        payload=b"original",
+                    )
+                )
+
+        events = await repo.list_events()
+        assert len(events) == 1
+        event = events[0]
+        assert event.metadata["ingress_handler"] == "external:plugin-original:events"
+        original_receipts = await repo.list_ingestion_receipts(event_id=event.id)
+        assert len(original_receipts) == 1
+        assert "external_plugin" not in original_receipts[0].metadata
+        assert "ingress_handlers" not in original_receipts[0].metadata
+
+        duplicate = await ingestion.accept(
+            IngressDelivery(
+                source="http:plugin-duplicate",
+                transport="http",
+                received_at=_now() + timedelta(seconds=1),
+                payload=b"duplicate",
+            )
+        )
+        assert duplicate.canonical_event is not None
+        assert duplicate.canonical_event.event.id == event.id
+        receipts = await repo.list_ingestion_receipts(event_id=event.id)
+        assert len(receipts) == 2
+        assert receipts[1].event_id == event.id
+        assert receipts[1].metadata["external_plugin"] == "plugin-duplicate"
+
+        transport = httpx.ASGITransport(app=create_api(repo))
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.get(f"/api/v1/events/{event.id}")
+        assert response.status_code == 200
+        projected = response.json()
+        assert projected["sources"] == ["vendor:motion"]
+        assert projected["origins"] == [
+            {
+                "kind": "plugin",
+                "id": "plugin-original",
+                "name": "Plugin Original",
+                "source": "vendor:motion",
+            }
+        ]
     finally:
         await engine.stop()
         await repo.close()
@@ -518,19 +722,22 @@ def test_public_receipt_projection_exposes_core_identity_not_vendor_claims():
     assert semantic_receipt_sources([receipt]) == ["example:udp"]
 
 
-def test_vendor_metadata_is_nested_under_its_plugin_namespace():
+@pytest.mark.parametrize("vendor", [{"model": "acme-x"}, None])
+def test_vendor_metadata_is_nested_under_its_plugin_namespace(vendor, caplog):
     """Caller vendor data is preserved but attributed to the real plugin, so
     one plugin cannot write into another plugin's vendor block."""
     merged = merge_delivery_metadata(
         plugin_id="plugin-b",
         device_id="cam-2",
-        metadata={"vendor": {"model": "acme-x"}, "note": "keep"},
+        metadata={"vendor": vendor, "note": "keep"},
     )
-    assert merged["vendor"] == {"plugin-b": {"model": "acme-x"}}
-    assert merged["note"] == "keep"
-    assert merged["plugin_id"] == "plugin-b"
-    # area_id stays a core-owned field, never a caller-settable metadata key.
-    assert "area_id" not in merged
+    assert merged == {
+        "vendor": {"plugin-b": vendor},
+        "note": "keep",
+        "plugin_id": "plugin-b",
+        "device_id": "cam-2",
+    }
+    assert not caplog.records
 
 
 def test_vendor_namespace_is_never_consulted_by_core_routing():
