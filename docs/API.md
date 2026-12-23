@@ -254,6 +254,19 @@ The Receipt representation continues to include `status`, `artifact_id`,
 `has_artifact`, `transport`, `reason`, and metadata; these endpoint semantics do
 not change the API response shape. A handler failure remains distinguishable
 from an intentional rejection by `reason` and the per-handler diagnostics.
+
+For a delivery submitted by a Device plugin, Receipt `metadata.plugin_id`
+identifies that plugin. When an external plugin's claim is selected, Receipt
+`metadata.external_plugin` records the registered interpreter. The canonical
+Event also records the selected handler. The API uses that handler to set the
+canonical origin's `kind` to `plugin` and `id` to the registered plugin ID,
+including when Receipt diagnostics are incomplete. `origins[].source` retains
+the observation's source label, which can be a vendor label such as
+`acme:tripwire`. For historical Events without a recognizable external handler
+ID, the API keeps the existing source display. A historical Receipt's
+`external_plugin` alone cannot establish the registered interpreter. See
+[reserved provenance fields and collision policy](PLUGINS.md#reserved-provenance-fields-and-collision-policy).
+
 Transport-level acknowledgements are separate from interpretation status. The
 Alarm Server HTTP endpoint returns HTTP `200` with `{"status":"ok","receipt_id":"..."}`
 after preserving the delivery, even when that Receipt is later `rejected`,

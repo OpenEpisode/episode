@@ -23,6 +23,13 @@ from episode.plugins.models import (
     PluginStatus,
     RawPluginDelivery,
 )
+from episode.plugins.provenance import (
+    RESERVED_OBSERVATION_KEYS,
+    ReservedKeyCollisionError,
+    authoritative_source,
+    detect_collisions,
+    merge_result_metadata,
+)
 
 
 def _load_entrypoint(manifest: ExternalPluginManifest):
@@ -97,15 +104,19 @@ class _ExternalIngress:
         internal_id = f"external:{self._plugin_id}:{registration.id}"
 
         def matches(envelope: ingress_models.StoredIngressEnvelope) -> bool:
-            belongs_to_plugin = (
-                envelope.transport == "plugin"
-                and envelope.metadata.get("plugin_id") == self._plugin_id
-            )
-            eligible = (
-                belongs_to_plugin
-                if self._plugin_kind == "device"
-                else envelope.transport != "plugin"
-            )
+            if self._plugin_kind == "device":
+                # Matcher authority comes from this plugin's registration and
+                # its assigned Devices, never from caller-claimed metadata.
+                # merge_delivery_metadata keeps metadata["plugin_id"]
+                # authoritative, so it can no longer be forged.
+                belongs_to_plugin = (
+                    envelope.transport == "plugin"
+                    and envelope.metadata.get("plugin_id") == self._plugin_id
+                    and envelope.device_id in self._devices
+                )
+                eligible = belongs_to_plugin
+            else:
+                eligible = envelope.transport != "plugin"
             return eligible and registration.matcher(_stored_delivery(envelope))
 
         async def handle(
@@ -131,6 +142,26 @@ class _ExternalIngress:
                 if isinstance(result.status, plugin_api.ReceiptStatus)
                 else result.status
             )
+
+            def guarded_source(claimed: str) -> str:
+                try:
+                    return authoritative_source(self._plugin_id, claimed)
+                except ReservedKeyCollisionError as exc:
+                    raise MalformedIngressHandlerResultError(str(exc)) from exc
+
+            for observation in (event, evidence):
+                if observation is not None:
+                    collisions = detect_collisions(observation.metadata, RESERVED_OBSERVATION_KEYS)
+                    if collisions:
+                        raise MalformedIngressHandlerResultError(
+                            "Plugin observation metadata may not set reserved "
+                            f"provenance keys {sorted(collisions)!r}."
+                        )
+            try:
+                result_metadata = merge_result_metadata(self._plugin_id, result.metadata)
+            except ReservedKeyCollisionError as exc:
+                raise MalformedIngressHandlerResultError(str(exc)) from exc
+
             return ingress_models.IngressHandlerResult(
                 claimed=result.claimed,
                 status=status,
@@ -139,7 +170,7 @@ class _ExternalIngress:
                         timestamp=event.timestamp,
                         event_type=event.event_type,
                         event_state=getattr(event.event_state, "value", event.event_state),
-                        source=event.source or f"plugin:{self._plugin_id}",
+                        source=guarded_source(event.source),
                         device_id=(
                             envelope.device_id if self._plugin_kind == "device" else event.device_id
                         ),
@@ -155,7 +186,7 @@ class _ExternalIngress:
                     ingress_models.EvidenceObservation(
                         timestamp=evidence.timestamp,
                         evidence_type=evidence.evidence_type,
-                        source=evidence.source or f"plugin:{self._plugin_id}",
+                        source=guarded_source(evidence.source),
                         mime_type=evidence.mime_type,
                         device_id=(
                             envelope.device_id
@@ -171,7 +202,7 @@ class _ExternalIngress:
                     else evidence
                 ),
                 external_id=result.external_id,
-                metadata={"external_plugin": self._plugin_id, **dict(result.metadata)},
+                metadata=result_metadata,
             )
 
         self._router.register(
