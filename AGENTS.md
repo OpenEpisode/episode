@@ -251,6 +251,9 @@ Before editing:
 - inspect `git status` and preserve unrelated or untracked work;
 - trace the existing path from transport to storage, engine, API, and UI;
 - identify the invariant and owner of the behavior being changed;
+- when a change makes a field or record authoritative for provenance, list every
+  reader of it (API projections, UI, exports) and the record each one trusts, and
+  test each through its public endpoint;
 - search for an existing contract before adding a new abstraction.
 
 While editing:
