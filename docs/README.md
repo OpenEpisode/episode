@@ -19,6 +19,12 @@ your checkout. Use docs and configuration examples from the chosen release tag.
 Features explicitly marked planned or future are not currently supported.
 A protocol integration does not imply support for every model or firmware.
 
+## Planning and work tracking
+
+The public documentation in this repository describes current behavior,
+limitations, and contribution contracts. See the [contributing guide](CONTRIBUTING.md#planning-and-issue-reporting)
+for how to report issues and request features.
+
 ## Install and verify capture
 
 1. Follow [Installation](INSTALLATION.md) for prerequisites, configuration,
@@ -80,7 +86,7 @@ separate.
 | Event | A canonical observation interpreted from preserved input. |
 | Evidence | Incident material such as a snapshot or recording; original bytes remain unchanged. |
 | Episode | An evolving interpretation of related activity in an Area, with a defined closing boundary. |
-| Annotation | Versioned derived information that does not change its source; general annotation/processing APIs remain planned. |
+| Annotation | Versioned derived information that does not change its source; no general annotation/processing API is implemented. |
 
 See [Architecture](ARCHITECTURE.md#domain-language) for precise lifecycle and
 provenance rules. Checksums help detect changed bytes; they are not signatures,
