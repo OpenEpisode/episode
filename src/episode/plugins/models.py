@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol
 from episode.domain.models import Device, DeviceDiscoveryUpdate
 
 if TYPE_CHECKING:
-    from episode.ingestion.router import IngressHandlerRegistration
+    from episode.ingestion.router import DrainReport, IngressHandlerRegistration
     from episode.media.registry import CameraMedia
 
 
@@ -102,7 +102,9 @@ class PluginIngressRouter(Protocol):
 
     def register(self, registration: IngressHandlerRegistration) -> None: ...
 
-    def unregister(self, handler_id: str) -> None: ...
+    def unregister(self, handler_id: str, *, owner: object | None = None) -> None: ...
+
+    async def drain(self, handler_ids: Iterable[str], timeout: float) -> DrainReport: ...
 
     def status(self, handler_id: str) -> Mapping[str, object] | None: ...
 
@@ -110,11 +112,13 @@ class PluginIngressRouter(Protocol):
 class PluginMediaRegistry(Protocol):
     """Narrow media discovery service exposed to plugins."""
 
-    def register(self, source: CameraMedia) -> None: ...
+    def register(self, source: CameraMedia, *, owner: object | None = None) -> None: ...
 
     def get(self, device_id: str, *, source_id: str | None = None) -> CameraMedia | None: ...
 
-    def unregister(self, device_id: str, *, source: str | None = None) -> None: ...
+    def unregister(
+        self, device_id: str, *, source: str | None = None, owner: object = ...
+    ) -> None: ...
 
 
 @dataclass(frozen=True)

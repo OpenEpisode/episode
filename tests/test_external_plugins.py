@@ -17,14 +17,15 @@ from episode.config import EpisodeConfig, ExternalPluginConfig
 from episode.domain.models import Area, Device, ReceiptStatus
 from episode.engine.bus import EventBus
 from episode.engine.engine import EpisodeEngine
-from episode.ingestion.models import IngressDelivery
+from episode.fencing import StaleGenerationError
+from episode.ingestion.models import IngressDelivery, StoredIngressEnvelope
 from episode.ingestion.router import IngressRouter
 from episode.ingestion.service import IngestionService
 from episode.media import MediaRegistry
 from episode.plugins.deliveries import RawPluginDeliveryStore
 from episode.plugins.external import discover_external_plugins, external_plugin_catalog
 from episode.plugins.external.manifest import parse_manifest
-from episode.plugins.external.runtime import _ExternalMedia
+from episode.plugins.external.runtime import _ExternalIngress, _ExternalMedia
 from episode.plugins.manager import PluginManager
 from episode.plugins.models import PluginContext, PluginState
 from episode.storage.repository import Repository
@@ -896,3 +897,525 @@ async def test_external_plugin_system_exit_is_isolated_and_module_removed(tmp_pa
 
     assert manager.statuses()[0]["state"] == PluginState.FAILED
     assert not any(name.startswith("_episode_external_terminating_plugin") for name in sys.modules)
+
+
+# --- EPI-7: generation fencing, drain-or-cancel, and reload hygiene ---------
+
+
+def test_stale_generation_media_adapter_actions_are_fenced(tmp_path):
+    # EPI-7 AC #1: a stopped generation's media adapter cannot mutate core
+    # state; every action raises a bounded documented error with no side effect.
+    registry = MediaRegistry()
+    camera = plugin_api.DeviceConfig(
+        id="camera",
+        name="Camera",
+        device_type="camera",
+        area_id="garden",
+    )
+    media = _ExternalMedia(
+        "camera-plugin",
+        PluginContext(tmp_path, media_registry=registry),
+        (camera,),
+        generation="gen-fenced",
+    )
+    media.register(plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.30/live"))
+    assert registry.get("camera") is not None
+
+    media.close()
+    media.close()  # idempotent
+    assert registry.get("camera") is None
+
+    with pytest.raises(StaleGenerationError):
+        media.register(
+            plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.30/live")
+        )
+    with pytest.raises(StaleGenerationError):
+        media.unregister("camera")
+
+
+@pytest.mark.asyncio
+async def test_stale_generation_ingress_adapter_actions_are_fenced(tmp_path):
+    # EPI-7 AC #1: a stopped generation's ingress adapter cannot submit
+    # deliveries or mutate registrations, media, or diagnostics.
+    router = IngressRouter()
+    adapter = _ExternalIngress(
+        "fenced",
+        "ingress",
+        PluginContext(
+            tmp_path / "plugins",
+            raw_delivery_sink=lambda _delivery: None,
+            ingress_router=router,
+        ),
+        (),
+        generation="gen-fenced",
+    )
+
+    async def handle(_delivery):
+        return plugin_api.HandlerResult(claimed=True)
+
+    adapter.register(
+        plugin_api.HandlerRegistration(id="h", matcher=lambda _delivery: True, handler=handle)
+    )
+    assert router.status("external:fenced:h") is not None
+
+    adapter.close()
+    adapter.close()  # idempotent
+    assert router.status("external:fenced:h") is None
+
+    with pytest.raises(StaleGenerationError):
+        adapter.register(
+            plugin_api.HandlerRegistration(id="h2", matcher=lambda _delivery: True, handler=handle)
+        )
+    with pytest.raises(StaleGenerationError):
+        adapter.unregister("h")
+    with pytest.raises(StaleGenerationError):
+        await adapter.submit(
+            plugin_api.RawDelivery(
+                device_id="camera",
+                received_at=datetime.now(tz=timezone.utc),
+                payload=b"x",
+            )
+        )
+    with pytest.raises(StaleGenerationError):
+        adapter.status("h")
+    report = await adapter.drain(timeout=0.05)
+    assert (report.drained, report.cancelled) == (0, 0)
+
+
+def test_same_id_replacement_survives_delayed_old_generation_cleanup(tmp_path):
+    # EPI-7 AC #1: deterministic handler ids allow same-id replacement, but a
+    # delayed cleanup from the replaced generation cannot remove the new
+    # generation's registration.
+    router = IngressRouter()
+
+    def context() -> PluginContext:
+        return PluginContext(
+            tmp_path / "plugins",
+            raw_delivery_sink=lambda _delivery: None,
+            ingress_router=router,
+        )
+
+    old = _ExternalIngress("replaced", "ingress", context(), (), generation="gen-old")
+    new = _ExternalIngress("replaced", "ingress", context(), (), generation="gen-new")
+
+    async def handle(_delivery):
+        return plugin_api.HandlerResult(claimed=True)
+
+    registration = plugin_api.HandlerRegistration(
+        id="h", matcher=lambda _delivery: True, handler=handle
+    )
+    old.register(registration)
+    # Simulate a replacement that took over the deterministic handler id while
+    # the old generation had not yet run its cleanup.
+    router.unregister("external:replaced:h", owner="gen-old")
+    new.register(registration)
+    assert router.status("external:replaced:h") is not None
+    # EPI-7 AC #6 (review follow-up): the replacement must not wipe the
+    # retired generation's counters.
+    retired = router.retired_status("external:replaced:h")
+    assert retired is not None
+    assert retired["generation"] == "gen-old"
+
+    old.close()  # delayed cleanup: must not touch the new generation
+    assert router.status("external:replaced:h") is not None
+
+    new.unregister("h")
+    assert router.status("external:replaced:h") is None
+    retired_new = router.retired_status("external:replaced:h")
+    assert retired_new is not None
+    assert retired_new["generation"] == "gen-new"
+
+
+def test_delayed_media_cleanup_cannot_remove_new_generation_sources(tmp_path):
+    # EPI-7 AC #1: media sources are recorded under their owning generation,
+    # so a delayed cleanup from a replaced generation removes nothing.
+    registry = MediaRegistry()
+    camera = plugin_api.DeviceConfig(
+        id="camera",
+        name="Camera",
+        device_type="camera",
+        area_id="garden",
+    )
+
+    def adapter(generation: str) -> _ExternalMedia:
+        return _ExternalMedia(
+            "camera-plugin",
+            PluginContext(tmp_path, media_registry=registry),
+            (camera,),
+            generation=generation,
+        )
+
+    old = adapter("gen-old")
+    new = adapter("gen-new")
+    old.register(plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.40/old"))
+    new.register(plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.40/new"))
+    assert registry.get("camera") is not None
+    assert registry.get("camera").stream_uri.endswith("/new")
+
+    old.close()
+    current = registry.get("camera")
+    assert current is not None and current.stream_uri.endswith("/new")
+
+    new.close()
+    assert registry.get("camera") is None
+
+
+@pytest.mark.asyncio
+async def test_non_callable_entrypoint_symbol_purges_generation_modules(tmp_path):
+    # EPI-7 AC #7: a non-callable entrypoint symbol is a factory failure; the
+    # generation's module must be purged so a retry loads fresh code.
+    plugin_root = tmp_path / "plugins" / "not-callable"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "episode-plugin.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "not-callable",
+                "name": "Not callable",
+                "version": "1.0.0",
+                "plugin_api": "1",
+                "kind": "ingress",
+                "entrypoint": "plugin.py:create_plugin",
+            }
+        )
+    )
+    (plugin_root / "plugin.py").write_text("create_plugin = 'not-callable'\n")
+    registrations = discover_external_plugins(
+        tmp_path / "plugins",
+        [ExternalPluginConfig(id="not-callable")],
+    )
+
+    def raw_delivery_sink(_delivery):
+        raise AssertionError("unreachable")
+
+    manager = PluginManager(
+        registrations,
+        PluginContext(
+            tmp_path / "plugins",
+            raw_delivery_sink=raw_delivery_sink,
+            ingress_router=IngressRouter(),
+        ),
+    )
+
+    await manager.start()
+
+    assert manager.statuses()[0]["state"] == PluginState.FAILED
+    assert not any(name.startswith("_episode_external_not_callable") for name in sys.modules)
+
+
+@pytest.mark.asyncio
+async def test_package_submodules_are_purged_and_reload_runs_fresh_code(tmp_path):
+    # EPI-7 AC #7: generation-owned helper submodules are cleaned with the
+    # entrypoint module, so a reload executes fresh code instead of reusing
+    # stale submodule state.
+    plugin_root = tmp_path / "plugins" / "reload-pkg"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "episode-plugin.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "reload-pkg",
+                "name": "Reload package",
+                "version": "1.0.0",
+                "plugin_api": "1",
+                "kind": "ingress",
+                "entrypoint": "__init__.py:create_plugin",
+                "capabilities": ["events"],
+            }
+        )
+    )
+    (plugin_root / "helper.py").write_text("MARKER = 'first'\n")
+    (plugin_root / "__init__.py").write_text(
+        """from . import helper
+from episode.plugin_api import PluginState, PluginStatus
+
+class Plugin:
+    def __init__(self, context):
+        self.context = context
+    async def start(self):
+        pass
+    async def stop(self):
+        pass
+    def status(self):
+        return PluginStatus(state=PluginState.READY, metrics={"marker": helper.MARKER})
+
+def create_plugin(context):
+    return Plugin(context)
+"""
+    )
+    prefix = "_episode_external_reload_pkg"
+
+    def manager_for() -> PluginManager:
+        registrations = discover_external_plugins(
+            tmp_path / "plugins",
+            [ExternalPluginConfig(id="reload-pkg")],
+        )
+        return PluginManager(
+            registrations,
+            PluginContext(
+                tmp_path / "plugins",
+                raw_delivery_sink=lambda _delivery: None,
+                ingress_router=IngressRouter(),
+            ),
+        )
+
+    manager = manager_for()
+    await manager.start()
+    assert manager.statuses()[0]["metrics"]["marker"] == "first"
+    loaded = [name for name in sys.modules if name.startswith(prefix)]
+    # The entrypoint package plus at least one dotted helper submodule.
+    assert len(loaded) > 1 and any("." in name for name in loaded)
+
+    await manager.stop()
+    assert not any(name.startswith(prefix) for name in sys.modules)
+
+    (plugin_root / "helper.py").write_text("MARKER = 'second'\n")
+    replacement = manager_for()
+    await replacement.start()
+    assert replacement.statuses()[0]["metrics"]["marker"] == "second"
+    await replacement.stop()
+    assert not any(name.startswith(prefix) for name in sys.modules)
+
+
+@pytest.mark.asyncio
+async def test_stop_during_dispatch_cancels_in_flight_handler_without_leaks(tmp_path):
+    # EPI-7 AC #3/#4: stop drains in-flight dispatches to a bounded,
+    # per-plugin configured deadline, cancels the remainder, releases the
+    # generation, and leaks no tasks, registrations, or modules.
+    plugin_root = tmp_path / "plugins" / "stop-blocking"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "episode-plugin.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "stop-blocking",
+                "name": "Stop blocking",
+                "version": "1.0.0",
+                "plugin_api": "1",
+                "kind": "ingress",
+                "entrypoint": "plugin.py:create_plugin",
+                "capabilities": ["events"],
+            }
+        )
+    )
+    (plugin_root / "plugin.py").write_text(
+        """import asyncio
+from episode.plugin_api import (
+    HandlerRegistration, HandlerResult, PluginState, PluginStatus,
+)
+
+class Plugin:
+    def __init__(self, context):
+        self.context = context
+        self.handled = 0
+        self.gate = asyncio.Event()
+    async def start(self):
+        self.context.ingress.register(HandlerRegistration(
+            id="slow", matcher=lambda delivery: True, handler=self.handle))
+    async def handle(self, delivery):
+        self.handled += 1
+        await self.gate.wait()
+        return HandlerResult(claimed=True)
+    async def stop(self):
+        pass
+    def status(self):
+        return PluginStatus(state=PluginState.READY, metrics={"handled": self.handled})
+
+def create_plugin(context):
+    return Plugin(context)
+"""
+    )
+    router = IngressRouter()
+    registrations = discover_external_plugins(
+        tmp_path / "plugins",
+        [ExternalPluginConfig(id="stop-blocking", drain_timeout=0.05)],
+    )
+    manager = PluginManager(
+        registrations,
+        PluginContext(
+            tmp_path / "plugins",
+            raw_delivery_sink=lambda _delivery: None,
+            ingress_router=router,
+        ),
+    )
+    await manager.start()
+    baseline = asyncio.all_tasks()
+    dispatch_task = asyncio.create_task(
+        router.dispatch(
+            StoredIngressEnvelope(
+                receipt_id="receipt",
+                artifact_id="artifact",
+                source="test",
+                transport="http",
+                received_at=datetime.now(tz=timezone.utc),
+                payload=b"blocked",
+                media_type="application/octet-stream",
+            )
+        )
+    )
+    for _ in range(200):
+        if manager.statuses()[0]["metrics"]["handled"] == 1:
+            break
+        await asyncio.sleep(0.005)
+    else:
+        raise AssertionError("handler never started")
+
+    await manager.stop()
+    results = await dispatch_task
+
+    assert [result.state for result in results] == ["cancelled"]
+    assert results[0].result is None
+    assert router.status("external:stop-blocking:slow") is None
+    retired = router.retired_status("external:stop-blocking:slow")
+    assert retired is not None
+    assert retired["cancelled"] == 1
+    assert asyncio.all_tasks() == baseline
+    assert not any(name.startswith("_episode_external_stop_blocking") for name in sys.modules)
+
+
+def _lifecycle_manager(tmp_path, plugin_id, plugin_source, *, drain_timeout=5.0):
+    """Build a manager for a one-handler device plugin whose lifecycle is scripted."""
+    plugin_root = tmp_path / "plugins" / plugin_id
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "episode-plugin.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": plugin_id,
+                "name": plugin_id,
+                "version": "1.0.0",
+                "plugin_api": "1",
+                "kind": "device",
+                "entrypoint": "plugin.py:create_plugin",
+            }
+        )
+    )
+    (plugin_root / "plugin.py").write_text(plugin_source)
+    camera = Device(id="camera", name="Camera", device_type="camera", area_id="garden")
+    router = IngressRouter()
+    media = MediaRegistry()
+    registrations = discover_external_plugins(
+        tmp_path / "plugins",
+        [ExternalPluginConfig(id=plugin_id, device_ids=[camera.id], drain_timeout=drain_timeout)],
+    )
+    manager = PluginManager(
+        registrations,
+        PluginContext(
+            tmp_path / "plugins",
+            configured_devices=(asdict(camera),),
+            raw_delivery_sink=lambda _delivery: None,
+            ingress_router=router,
+            media_registry=media,
+        ),
+    )
+    return manager, router, media, camera
+
+
+def _plugin_source(*, start_body="", stop_body="pass"):
+    return f"""import asyncio
+from episode.plugin_api import (
+    HandlerRegistration, HandlerResult, MediaSource, PluginState, PluginStatus,
+)
+
+class Plugin:
+    def __init__(self, context):
+        self.context = context
+    async def start(self):
+        self.context.ingress.register(HandlerRegistration(
+            id="events", matcher=lambda delivery: True, handler=self.handle))
+        self.context.media.register(MediaSource(
+            device_id=self.context.devices[0].id, stream_uri="rtsp://192.0.2.10/live"))
+{start_body}
+    async def handle(self, delivery):
+        return HandlerResult(claimed=True)
+    async def stop(self):
+        {stop_body}
+    def status(self):
+        return PluginStatus(state=PluginState.READY)
+
+def create_plugin(context):
+    return Plugin(context)
+"""
+
+
+@pytest.mark.asyncio
+async def test_start_failure_after_partial_acquisition_releases_the_generation(tmp_path):
+    # EPI-7 AC #4/#5: a start() that fails after registering ingress and media
+    # leaves no registration, media source, or module behind.
+    manager, router, media, camera = _lifecycle_manager(
+        tmp_path,
+        "start-raises",
+        _plugin_source(start_body='        raise RuntimeError("start failed")'),
+    )
+
+    await manager.start()
+
+    status = manager.statuses()[0]
+    assert status["state"] == PluginState.FAILED
+    assert router.status("external:start-raises:events") is None
+    assert media.get(camera.id) is None
+    assert not any(name.startswith("_episode_external_start_raises") for name in sys.modules)
+
+
+@pytest.mark.asyncio
+async def test_stop_failure_still_releases_the_generation(tmp_path):
+    # EPI-7 AC #7: a plugin whose stop() raises cannot keep the generation's
+    # registrations, media, or modules alive.
+    manager, router, media, camera = _lifecycle_manager(
+        tmp_path,
+        "stop-raises",
+        _plugin_source(stop_body='raise RuntimeError("stop failed")'),
+    )
+    await manager.start()
+    assert router.status("external:stop-raises:events") is not None
+    assert media.get(camera.id) is not None
+
+    await manager.stop()
+
+    assert router.status("external:stop-raises:events") is None
+    assert media.get(camera.id) is None
+    assert not any(name.startswith("_episode_external_stop_raises") for name in sys.modules)
+
+
+@pytest.mark.asyncio
+async def test_cancelled_stop_still_releases_the_generation(tmp_path):
+    # EPI-7 AC #5: close is cancellation-safe, so an interrupted stop finishes
+    # releasing the generation before the cancellation propagates.
+    manager, router, media, camera = _lifecycle_manager(
+        tmp_path,
+        "stop-cancelled",
+        _plugin_source(stop_body="await asyncio.Event().wait()"),
+    )
+    await manager.start()
+    stopping = asyncio.create_task(manager.stop())
+    await asyncio.sleep(0.05)
+    stopping.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+
+    assert router.status("external:stop-cancelled:events") is None
+    assert media.get(camera.id) is None
+    assert not any(name.startswith("_episode_external_stop_cancelled") for name in sys.modules)
+
+
+@pytest.mark.asyncio
+async def test_stop_drains_with_the_configured_timeout(tmp_path, monkeypatch):
+    # EPI-7 maintainer decision: the drain bound is the plugin's configured
+    # drain_timeout, not a fixed constant.
+    seen: list[float] = []
+    original = _ExternalIngress.drain
+
+    async def recording_drain(self, timeout):
+        seen.append(timeout)
+        return await original(self, timeout)
+
+    monkeypatch.setattr(_ExternalIngress, "drain", recording_drain)
+    manager, _router, _media, _camera = _lifecycle_manager(
+        tmp_path, "drain-configured", _plugin_source(), drain_timeout=7.5
+    )
+    await manager.start()
+
+    await manager.stop()
+
+    assert seen == [7.5]

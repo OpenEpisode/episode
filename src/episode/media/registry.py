@@ -9,6 +9,10 @@ import httpx
 VIDEO_METADATA_KINDS = ("configured", "capabilities", "observed", "unknown")
 MAX_VIDEO_SOURCES_PER_DEVICE = 64
 
+# Sentinel distinguishing "caller did not pass an owner" (legacy behaviour,
+# removal filtered only by source name) from an explicit owner token.
+_UNSPECIFIED_OWNER = object()
+
 
 @dataclass(frozen=True)
 class VideoMode:
@@ -169,6 +173,11 @@ class MediaRegistry:
     def __init__(self):
         self._sources: dict[str, dict[str, CameraMedia]] = {}
         self._defaults: dict[str, str] = {}
+        # Ownership tokens per (device_id, source_id). A generation-scoped
+        # unregister only removes sources recorded under its own token, so a
+        # delayed cleanup from a replaced generation cannot remove the active
+        # generation's media sources.
+        self._owners: dict[str, dict[str, object]] = {}
 
     @staticmethod
     def _descriptor(source: CameraMedia) -> VideoSourceDescriptor:
@@ -184,12 +193,19 @@ class MediaRegistry:
             default=True,
         )
 
-    def register(self, source: CameraMedia) -> None:
+    def register(self, source: CameraMedia, *, owner: object | None = None) -> None:
         descriptor = self._descriptor(source)
         sources = self._sources.setdefault(source.device_id, {})
         if descriptor.id not in sources and len(sources) >= MAX_VIDEO_SOURCES_PER_DEVICE:
             raise ValueError("Device has reached the video source registration limit")
         sources[descriptor.id] = source
+        owners = self._owners.setdefault(source.device_id, {})
+        if owner is not None:
+            owners[descriptor.id] = owner
+        else:
+            owners.pop(descriptor.id, None)
+        if not owners:
+            self._owners.pop(source.device_id, None)
         current_default_id = self._defaults.get(source.device_id)
         current_default = sources.get(current_default_id)
         if descriptor.default and self._usable_for_recording(source):
@@ -274,17 +290,39 @@ class MediaRegistry:
             )
         )
 
-    def unregister(self, device_id: str, *, source: str | None = None) -> None:
+    def unregister(
+        self,
+        device_id: str,
+        *,
+        source: str | None = None,
+        owner: object = _UNSPECIFIED_OWNER,
+    ) -> None:
         sources = self._sources.get(device_id)
         if not sources:
             return
-        removed = [
-            source_id
-            for source_id, current in sources.items()
-            if source is None or current.source == source
-        ]
+        owners = self._owners.get(device_id, {})
+        if owner is _UNSPECIFIED_OWNER:
+            removed = [
+                source_id
+                for source_id, current in sources.items()
+                if source is None or current.source == source
+            ]
+        else:
+            # Generation-scoped removal: only sources recorded under this
+            # owner token are removed, so a stale generation cannot delete
+            # the active generation's registrations.
+            removed = [
+                source_id
+                for source_id, current in sources.items()
+                if (source is None or current.source == source) and owners.get(source_id) is owner
+            ]
         for source_id in removed:
             sources.pop(source_id, None)
+            owners.pop(source_id, None)
+        if owners:
+            self._owners[device_id] = owners
+        else:
+            self._owners.pop(device_id, None)
         if not sources:
             self._sources.pop(device_id, None)
             self._defaults.pop(device_id, None)

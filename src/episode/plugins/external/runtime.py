@@ -1,17 +1,21 @@
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+import logging
 import re
 import sys
-from collections.abc import Mapping
+import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from hashlib import sha256
 
 from episode import plugin_api
 from episode.config import ExternalPluginConfig
+from episode.fencing import StaleGenerationError
 from episode.ingestion import models as ingress_models
 from episode.ingestion.models import MalformedIngressHandlerResultError
-from episode.ingestion.router import IngressHandlerRegistration
+from episode.ingestion.router import DrainReport, IngressHandlerRegistration
 from episode.media import CameraMedia, VideoMode, VideoSourceDescriptor
 from episode.plugins.external.manifest import ExternalPluginManifest
 from episode.plugins.models import (
@@ -31,8 +35,29 @@ from episode.plugins.provenance import (
     merge_result_metadata,
 )
 
+logger = logging.getLogger(__name__)
 
-def _load_entrypoint(manifest: ExternalPluginManifest):
+
+def _purge_generation_modules(module_name: str | None) -> None:
+    """Remove one generation's entrypoint module and its helper submodules.
+
+    Plugin code is loaded under a deterministic module name, so leaving a
+    generation's modules behind would let a later generation's package import
+    reuse stale submodule code. Purging on every failure path and on stop
+    guarantees a reload executes fresh code.
+    """
+    if not module_name:
+        return
+    prefix = f"{module_name}."
+    for name in [
+        candidate
+        for candidate in sys.modules
+        if candidate == module_name or candidate.startswith(prefix)
+    ]:
+        sys.modules.pop(name, None)
+
+
+def _load_entrypoint(manifest: ExternalPluginManifest) -> tuple[Callable, str]:
     if not manifest.entrypoint_file.is_file():
         raise plugin_api.PluginConfigurationError(
             f"Plugin entrypoint {manifest.entrypoint_file.name!r} does not exist."
@@ -53,14 +78,15 @@ def _load_entrypoint(manifest: ExternalPluginManifest):
     try:
         spec.loader.exec_module(module)
     except BaseException:
-        sys.modules.pop(module_name, None)
+        _purge_generation_modules(module_name)
         raise
     factory = getattr(module, manifest.entrypoint_symbol, None)
     if not callable(factory):
+        _purge_generation_modules(module_name)
         raise plugin_api.PluginConfigurationError(
             f"Plugin entrypoint symbol {manifest.entrypoint_symbol!r} is not callable."
         )
-    return factory
+    return factory, module_name
 
 
 def _stored_delivery(envelope: ingress_models.StoredIngressEnvelope) -> plugin_api.StoredDelivery:
@@ -88,6 +114,7 @@ class _ExternalIngress:
         plugin_kind: str,
         context: PluginContext,
         devices: tuple[plugin_api.DeviceConfig, ...],
+        generation: str | None = None,
     ) -> None:
         if context.ingress_router is None or context.raw_delivery_sink is None:
             raise plugin_api.PluginConfigurationError("Raw-first ingress services are unavailable.")
@@ -97,8 +124,21 @@ class _ExternalIngress:
         self._sink = context.raw_delivery_sink
         self._devices = {device.id: device for device in devices}
         self._handlers: dict[str, str] = {}
+        # One generation token per runtime start. Registrations carry it as
+        # their owner, so a delayed cleanup from a replaced generation cannot
+        # remove the active generation's handlers (EPI-7 AC #1).
+        self._generation = generation or uuid.uuid4().hex
+        self._stopping = False
+        self._closed = False
+
+    def _ensure_active(self, *, mutating: bool) -> None:
+        if self._closed or (self._stopping and mutating):
+            raise StaleGenerationError(
+                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
+            )
 
     def register(self, registration: plugin_api.HandlerRegistration) -> None:
+        self._ensure_active(mutating=True)
         if registration.id in self._handlers:
             raise ValueError(f"Handler {registration.id!r} is already registered")
         internal_id = f"external:{self._plugin_id}:{registration.id}"
@@ -211,16 +251,21 @@ class _ExternalIngress:
                 matcher=matches,
                 handler=handle,
                 timeout=registration.timeout,
+                owner=self._generation,
             )
         )
         self._handlers[registration.id] = internal_id
 
     def unregister(self, handler_id: str) -> None:
+        self._ensure_active(mutating=True)
         internal_id = self._handlers.pop(handler_id, None)
         if internal_id:
-            self._router.unregister(internal_id)
+            self._router.unregister(internal_id, owner=self._generation)
 
     async def submit(self, delivery: plugin_api.RawDelivery) -> None:
+        # Stop accepting: once the generation is draining or closed, late
+        # deliveries are fenced instead of entering the raw-first pipeline.
+        self._ensure_active(mutating=True)
         device = self._devices.get(delivery.device_id)
         if device is None:
             raise ValueError(
@@ -241,12 +286,48 @@ class _ExternalIngress:
         )
 
     def status(self, handler_id: str) -> Mapping[str, object] | None:
+        if self._closed:
+            raise StaleGenerationError(
+                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
+            )
         internal_id = self._handlers.get(handler_id)
         return self._router.status(internal_id) if internal_id else None
 
+    async def drain(self, timeout: float) -> DrainReport:
+        """Stop accepting and drain this generation's in-flight dispatches.
+
+        First step of the stop ordering: submissions and new registrations are
+        fenced, then in-flight dispatches are waited for up to ``timeout``
+        before the remainder is cancelled. Returns a bounded report of the
+        drained and cancelled dispatches.
+        """
+        if self._closed:
+            return DrainReport()
+        self._stopping = True
+        internal_ids = tuple(self._handlers.values())
+        if not internal_ids:
+            return DrainReport()
+        return await self._router.drain(internal_ids, timeout)
+
     def close(self) -> None:
-        for handler_id in tuple(self._handlers):
-            self.unregister(handler_id)
+        # Idempotent and cancellation-safe: close performs no awaits, so an
+        # interrupted stop can always finish releasing this generation.
+        if self._closed:
+            return
+        self._closed = True
+        self._stopping = True
+        handlers = self._handlers
+        self._handlers = {}
+        for internal_id in handlers.values():
+            try:
+                self._router.unregister(internal_id, owner=self._generation)
+            except StaleGenerationError:
+                # A replacement generation already owns this handler id;
+                # this delayed cleanup must not touch it.
+                logger.debug(
+                    "Ingress handler %s was already owned by a newer plugin generation",
+                    internal_id,
+                )
 
 
 class _ExternalMedia:
@@ -255,13 +336,24 @@ class _ExternalMedia:
         plugin_id: str,
         context: PluginContext,
         devices: tuple[plugin_api.DeviceConfig, ...],
+        generation: str | None = None,
     ) -> None:
         self._plugin_id = plugin_id
         self._registry = context.media_registry
         self._device_ids = {device.id for device in devices}
         self._registered: set[str] = set()
+        # Shared with the ingress adapter: one token per runtime start.
+        # Media registrations are recorded under this owner so a delayed
+        # cleanup from a replaced generation cannot remove the active
+        # generation's sources (EPI-7 AC #1).
+        self._generation = generation or uuid.uuid4().hex
+        self._closed = False
 
     def register(self, source: plugin_api.MediaSource) -> None:
+        if self._closed:
+            raise StaleGenerationError(
+                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
+            )
         if source.device_id not in self._device_ids:
             raise ValueError(
                 f"Device {source.device_id!r} is not assigned to plugin {self._plugin_id!r}"
@@ -312,20 +404,47 @@ class _ExternalMedia:
                 profile_token=source.profile_token,
                 source=source_name,
                 video_source=video_source,
-            )
+            ),
+            owner=self._generation,
         )
         self._registered.add(source.device_id)
 
     def unregister(self, device_id: str) -> None:
+        if self._closed:
+            raise StaleGenerationError(
+                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
+            )
         if device_id not in self._registered:
             return
         if self._registry is not None:
-            self._registry.unregister(device_id, source=f"external:{self._plugin_id}")
+            self._registry.unregister(
+                device_id,
+                source=f"external:{self._plugin_id}",
+                owner=self._generation,
+            )
         self._registered.discard(device_id)
 
     def close(self) -> None:
-        for device_id in tuple(self._registered):
-            self.unregister(device_id)
+        # Idempotent and cancellation-safe: close performs no awaits.
+        if self._closed:
+            return
+        self._closed = True
+        devices = tuple(self._registered)
+        self._registered.clear()
+        if self._registry is None:
+            return
+        for device_id in devices:
+            try:
+                self._registry.unregister(
+                    device_id,
+                    source=f"external:{self._plugin_id}",
+                    owner=self._generation,
+                )
+            except StaleGenerationError:
+                logger.debug(
+                    "Media sources of plugin %s were already owned by a newer generation",
+                    self._plugin_id,
+                )
 
 
 def _public_device(value: Mapping[str, object], plugin_id: str) -> plugin_api.DeviceConfig:
@@ -389,10 +508,20 @@ class ExternalManagedPlugin(ManagedPlugin):
                 "A device plugin requires at least one device_id."
             )
         self._manifest = manifest
-        self._ingress = _ExternalIngress(manifest.id, manifest.kind, context, devices)
-        self._media = _ExternalMedia(manifest.id, context, devices)
+        # Core-owned bound for the drain step of the stop/reload ordering,
+        # configured per plugin in episode.json (ExternalPluginConfig).
+        self._drain_timeout = configured.drain_timeout
+        # One generation token per runtime start, shared by both adapters and
+        # carried into every registration they make (EPI-7 AC #1).
+        self._generation = uuid.uuid4().hex
+        self._module_name: str | None = None
+        self._ingress = _ExternalIngress(
+            manifest.id, manifest.kind, context, devices, generation=self._generation
+        )
+        self._media = _ExternalMedia(manifest.id, context, devices, generation=self._generation)
         try:
-            factory = _load_entrypoint(manifest)
+            factory, module_name = _load_entrypoint(manifest)
+            self._module_name = module_name
             self._plugin = factory(
                 plugin_api.PluginContext(
                     plugin_id=manifest.id,
@@ -409,11 +538,23 @@ class ExternalManagedPlugin(ManagedPlugin):
                         f"Plugin does not implement required {method}()."
                     )
         except BaseException as error:
-            self._ingress.close()
-            self._media.close()
+            # Manifest/import/factory failures release every resource and
+            # module this generation touched, so a retry loads fresh code.
+            self._release_generation()
             if isinstance(error, SystemExit):
                 raise RuntimeError("Plugin attempted to terminate the Episode process") from error
             raise
+
+    def _release_generation(self) -> None:
+        """Fence the generation, release its resources, and purge its modules.
+
+        Idempotent: every release step is safe to repeat and never touches
+        another generation's registrations, media, or diagnostics.
+        """
+        self._ingress.close()
+        self._media.close()
+        _purge_generation_modules(self._module_name)
+        self._module_name = None
 
     def status(self) -> PluginStatus:
         try:
@@ -437,15 +578,39 @@ class ExternalManagedPlugin(ManagedPlugin):
     async def start(self) -> None:
         try:
             await self._plugin.start()
-        except SystemExit as error:
-            raise RuntimeError("Plugin attempted to terminate the Episode process") from error
+        except BaseException as error:
+            # Roll back partial acquisition: fence the adapters, release any
+            # resources acquired before the failure, and purge this
+            # generation's modules so a retry loads fresh code.
+            self._release_generation()
+            if isinstance(error, SystemExit):
+                raise RuntimeError("Plugin attempted to terminate the Episode process") from error
+            raise
 
     async def stop(self) -> None:
+        # Stop/reload ordering (EPI-7 AC #3): the plugin stops producing,
+        # in-flight dispatches drain to a bounded deadline, the remainder is
+        # cancelled, and only then are resources and modules released.
         try:
             try:
                 await self._plugin.stop()
             except SystemExit as error:
                 raise RuntimeError("Plugin attempted to terminate the Episode process") from error
         finally:
-            self._ingress.close()
-            self._media.close()
+            await self._drain_and_release()
+
+    async def _drain_and_release(self) -> None:
+        try:
+            await self._ingress.drain(timeout=self._drain_timeout)
+        except asyncio.CancelledError:
+            # An interrupted stop still finishes releasing this generation;
+            # router.drain already fenced the in-flight dispatches.
+            self._release_generation()
+            raise
+        except Exception:
+            logger.warning(
+                "Plugin %s drain failed during stop; releasing its resources",
+                self._manifest.id,
+                exc_info=True,
+            )
+        self._release_generation()
