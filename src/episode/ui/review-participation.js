@@ -38,7 +38,7 @@ export function eventParticipationBadge(participation) {
   const filtered = participation?.reason === "generic_event_filtered";
   const label = filtered
     ? participationFilterLabel(participation)
-    : `Capture excluded · ${escHtml(participationProfileName(participation))}`;
+    : `Capture excluded · ${participationProfileName(participation)}`;
   return `<span class="badge ${filtered ? "badge-capture-filtered" : "badge-capture-excluded"}">${escHtml(label)}</span>`;
 }
 

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { realDomUrl } from "./_real-dom.mjs";
 
 const moduleUrl = source =>
   "data:text/javascript;base64," + Buffer.from(source).toString("base64");
@@ -28,9 +29,7 @@ const dialogsUrl = moduleUrl(`
   export function closeDialog() { globalThis.systemDialogCloses += 1; }
   export function notify(message) { globalThis.systemNotification = message; }
 `);
-const domUrl = moduleUrl(`
-  export function escHtml(value) { return String(value ?? ""); }
-`);
+const domUrl = realDomUrl;
 const formatUrl = moduleUrl(`
   export function fmtBytes(value) { return String(value ?? 0); }
   export function fmtShort(value) { return String(value ?? ""); }
@@ -49,7 +48,7 @@ const eventFilterSource = await readFile(
   "utf8",
 );
 const eventFilterUrl = moduleUrl(
-  eventFilterSource.replace('"./dom.js"', JSON.stringify(moduleUrl(`export function escHtml(value) { return String(value ?? ""); }`))),
+  eventFilterSource.replace('"./dom.js"', JSON.stringify(realDomUrl)),
 );
 const inventoryUrl = moduleUrl(`
   export function confirmAreaDelete() {}
@@ -368,5 +367,155 @@ test("System Storage flags an unreadable policy and a period above the default",
   } finally {
     Object.assign(settings, original);
     if (!("warnings" in original)) delete settings.warnings;
+  }
+});
+
+test("Integration diagnostics escape hostile values for HTML exactly once", () => {
+  const poison = `"><img src=x onerror=alert(1)> & 'q'`;
+  const html = module.renderDiagnosticDetails({
+    summary: poison,
+    last_error: poison,
+    [`key${poison}`]: poison,
+    event_topics: [poison, "Topic2"],
+    profiles: [{ token: poison, name: poison, encoding: poison, width: 3840 }],
+  });
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=alert/, "no injected attribute");
+  assert.match(html, /&lt;img src=x onerror=alert\(1\)&gt; &amp; &#039;q&#039;/, "shown once as text");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, "nothing is double-escaped");
+});
+
+test("External URL keeps raw text: shown once in the form, saved without entities", async () => {
+  const saved = `https://episode.example/?a=1&b="2"&c=<x>&d=%26amp%3B`;
+  globalThis.systemResponses["/settings/installation"] = { external_url: saved };
+  await module.systemStatus();
+  const html = globalThis.systemHtml;
+  assert.doesNotMatch(html, /value="https:\/\/episode\.example\/\?a=1&b=/, "raw & must not reach the attribute");
+  assert.doesNotMatch(html, /<x>/, "no raw markup from the saved address");
+  const attribute = html.match(/name="external_url"[^>]+value="([^"]*)"/)[1];
+  const decoded = attribute.replaceAll("&lt;", "<").replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"').replaceAll("&#039;", "'").replaceAll("&amp;", "&");
+  assert.equal(decoded, saved, "a browser decodes the attribute once to the saved address");
+
+  globalThis.systemRequests = [];
+  await globalThis.window.saveInstallationSettings({ external_url: decoded });
+  assert.equal(globalThis.systemRequests.at(-1).options.body.external_url, saved);
+});
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+// Date fields go through fmt*(), which never echoes its input in production
+// (it prints digits or a dash) but whose test stub does, so they stay valid.
+const poisonStrings = (value, key = "") => {
+  if (typeof value === "string") return /(_at|timestamp)$/.test(key) ? value : value + POISON;
+  if (Array.isArray(value)) return value.map(item => poisonStrings(item, key));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, poisonStrings(item, name)]));
+  }
+  return value;
+};
+
+test("every System section escapes hostile diagnostics, integrations and settings exactly once", async () => {
+  const saved = structuredClone(globalThis.systemResponses);
+  try {
+    const diagnostics = poisonStrings(globalThis.systemResponses["/diagnostics"]);
+    diagnostics.integrations = [poisonStrings({
+      id: "onvif:cam", name: "Camera", type: "onvif", kind: "device", state: "healthy",
+      device_id: "cam", capabilities: ["video"], summary: "Connected",
+      details: { model: "X", last_error: "none", profiles: [{ token: "main", name: "Main" }], tags: ["a", "b"] },
+    })];
+    globalThis.systemResponses["/diagnostics"] = diagnostics;
+    globalThis.systemResponses["/settings/installation"] = { external_url: `https://episode.example/${POISON}` };
+    globalThis.systemResponses["/settings/retention"] = {
+      enabled: true, retention_days: `30${POISON}`, policy_state: "unconfirmed", confirmed_at: null, notice: `notice${POISON}`,
+    };
+    globalThis.systemResponses["/settings/episode"] = {
+      quiescent_grace_seconds: `5${POISON}`, default_quiescent_grace_seconds: `5${POISON}`,
+      min_quiescent_grace_seconds: `0${POISON}`, max_quiescent_grace_seconds: `60${POISON}`, notice: `notice${POISON}`,
+    };
+    for (const section of [undefined, "recordings", "integrations", "storage"]) {
+      await module.systemStatus(section);
+      const html = globalThis.systemHtml;
+      assert.ok(html.length > 0, `${section ?? "overview"} rendered`);
+      assert.doesNotMatch(html, /<img src=x/i, `${section ?? "overview"}: no injected element near: ${JSON.stringify(html.match(/[\s\S]{0,160}<img src=x[\s\S]{0,60}/)?.[0])}`);
+      assert.doesNotMatch(html, /"\s*onerror=/i, `${section ?? "overview"}: no injected attribute`);
+      assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, `${section ?? "overview"}: nothing double-escaped`);
+    }
+  } finally {
+    globalThis.systemResponses = saved;
+  }
+});
+
+test("Devices, Areas and Device detail pages escape hostile API text exactly once", async () => {
+  const saved = globalThis.systemResponses;
+  const device = poisonStrings({
+    id: "cam", name: "Camera", device_type: "camera", area_id: "yard", enabled: true, state: "healthy",
+    setup_state: "ready", ip_address: "192.0.2.10", capabilities: ["video"],
+    identity: { manufacturer: "Acme", model: "X1", firmware_version: "1.0" },
+    integrations: [{ id: "onvif:cam", type: "onvif", kind: "device", state: "healthy", summary: "ok", details: { model: "X" } }],
+    event_filter: null, capture_policy: { recording: "on_event", snapshot: "on_event" },
+    episode_policy: { activity_window_seconds: 30 },
+  });
+  const area = poisonStrings({ id: "yard", name: "Yard", location: "Back", enabled: true });
+  device.enabled = true;
+  device.area_id = area.id;
+  device.id = "cam";
+  const event = poisonStrings({
+    id: "e1", timestamp: "2026-09-28T20:00:00Z", event_type: "motion", event_state: "active",
+    device_id: "cam", source: "camera", sources: ["camera"],
+  });
+  event.timestamp = "2026-09-28T20:00:00Z";
+  try {
+    globalThis.systemResponses = {
+      ...saved,
+      "/devices?include_disabled=true": [device],
+      "/areas?include_disabled=true": [area],
+      "/devices/cam": device,
+      "/events?device_id=cam&limit=12": [event],
+      "/evidence?device_id=cam&limit=24": [],
+    };
+    for (const [name, render] of [
+      ["devices", () => module.devices()],
+      ["areas", () => module.areas()],
+      ["deviceView", () => module.deviceView("cam")],
+    ]) {
+      globalThis.systemHtml = "";
+      await render();
+      const html = globalThis.systemHtml;
+      assert.ok(html.length > 100, `${name} rendered`);
+      assert.match(html, /&lt;img src=x/i, `${name}: the hostile text is shown, escaped`);
+      assert.doesNotMatch(html, /<img src=x/i, `${name}: no injected element`);
+      assert.doesNotMatch(html.replace(/\sonerror="[^"]*"/g, ""), /"\s*onerror=/i, `${name}: no injected attribute`);
+      assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, `${name}: nothing double-escaped`);
+    }
+  } finally {
+    globalThis.systemResponses = saved;
+  }
+});
+
+test("hostile settling-grace settings fall back to numeric defaults and never reach the markup", async () => {
+  const saved = globalThis.systemResponses;
+  try {
+    globalThis.systemResponses = {
+      ...saved,
+      "/settings/episode": {
+        quiescent_grace_seconds: `5${POISON}`, default_quiescent_grace_seconds: `5${POISON}`,
+        min_quiescent_grace_seconds: `0${POISON}`, max_quiescent_grace_seconds: `60${POISON}`, notice: "n",
+      },
+    };
+    let found = false;
+    for (const section of [undefined, "recordings", "integrations", "storage"]) {
+      await module.systemStatus(section);
+      const html = globalThis.systemHtml;
+      const form = html.match(/name="quiescent_grace_seconds"[^>]*>/);
+      if (!form) continue;
+      found = true;
+      assert.doesNotMatch(form[0], /img|onerror|alert|&/i, "no input text reaches the form");
+      assert.match(form[0], /min="\d+"/);
+      assert.match(form[0], /max="\d+"/);
+      assert.match(form[0], /value="\d+"/);
+    }
+    assert.ok(found, "the settling-grace form rendered in at least one section");
+  } finally {
+    globalThis.systemResponses = saved;
   }
 });

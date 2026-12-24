@@ -1,5 +1,3 @@
-import { escapeApiData } from "./dom.js";
-
 export const API = "/api/v1";
 
 async function errorMessage(response) {
@@ -24,7 +22,7 @@ async function errorMessage(response) {
 export async function api(path) {
   const response = await fetch(API + path);
   if (!response.ok) throw new Error(await errorMessage(response));
-  return escapeApiData(await response.json());
+  return response.json();
 }
 
 export async function apiBlob(path) {
@@ -55,5 +53,5 @@ export async function apiRequest(path, { method = "GET", body } = {}) {
     throw new Error(await errorMessage(response));
   }
   if (response.status === 204) return null;
-  return escapeApiData(await response.json());
+  return response.json();
 }

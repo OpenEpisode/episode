@@ -1,6 +1,6 @@
 import { apiRequest } from "./api.js";
 import { closeDialog, confirmDialog, notify, openDialog } from "./dialogs.js";
-import { escHtml } from "./dom.js";
+import { cssString, escHtml } from "./dom.js";
 import {
   deviceEventFilterSelect,
   EVENT_CLASS_LABELS,
@@ -13,16 +13,6 @@ import { titleCase } from "./format.js";
 const selected = value => value ? " selected" : "";
 const checked = value => value ? " checked" : "";
 const numberOrNull = value => value ? Number(value) : null;
-
-function decodeApiText(value) {
-  const element = document.createElement("textarea");
-  element.innerHTML = String(value ?? "");
-  return element.value;
-}
-
-function safeValue(value) {
-  return escHtml(decodeApiText(value));
-}
 
 function field(formData, name) {
   return String(formData.get(name) || "").trim();
@@ -39,8 +29,8 @@ export function openAreaEditor(area, onSaved) {
     subtitle: "Areas group related activity and define the current correlation boundary.",
     content: `
       <div class="form-grid">
-        <label class="field field-span"><span>Name</span><input name="name" required maxlength="80" value="${safeValue(area?.name || "")}" placeholder="Front entrance"></label>
-        <label class="field field-span"><span>Location <small>optional</small></span><input name="location" maxlength="200" value="${safeValue(area?.location || "")}" placeholder="Main gate and approach"></label>
+        <label class="field field-span"><span>Name</span><input name="name" required maxlength="80" value="${escHtml(area?.name || "")}" placeholder="Front entrance"></label>
+        <label class="field field-span"><span>Location <small>optional</small></span><input name="location" maxlength="200" value="${escHtml(area?.location || "")}" placeholder="Main gate and approach"></label>
         ${editing ? `<label class="toggle-row field-span"><input type="checkbox" name="enabled"${checked(area.enabled)}><span><strong>Active</strong><small>Disabled Areas remain available to historical Episodes.</small></span></label>` : `
         <details class="form-advanced field-span"><summary>Advanced</summary>
           <label class="field"><span>Area ID <small>generated if empty</small></span><input name="id" maxlength="64" pattern="[a-z0-9][a-z0-9_-]*" placeholder="front-entrance"></label>
@@ -90,7 +80,7 @@ function deviceDefaults(device) {
 }
 
 function integrationToggle(name, title, description, enabled, body, attributes = "") {
-  return `<fieldset class="integration-option" data-integration="${name}" ${attributes}>
+  return `<fieldset class="integration-option" data-integration="${escHtml(name)}" ${attributes}>
     <label class="toggle-row integration-toggle">
       <input type="checkbox" name="${name}_enabled"${checked(enabled)}>
       <span><strong>${title}</strong><small>${description}</small></span>
@@ -123,7 +113,7 @@ const integrationIds = {
 
 function integrationOptionAttributes(name) {
   const group = name === "reolink" ? "reolink" : name === "onvif" ? "generic" : "hikvision";
-  return `data-integration-id="${safeValue(integrationIds[name] || name)}" data-vendor="${group}"`;
+  return `data-integration-id="${escHtml(integrationIds[name] || name)}" data-vendor="${escHtml(group)}"`;
 }
 
 function normalizedManufacturer(value) {
@@ -223,15 +213,15 @@ function renderValidationResults(results = {}, visibleKeys = null) {
     };
     const status = validationStatuses.has(result.status) ? result.status : "unavailable";
     const capabilities = (result.capabilities || [])
-      .map(capability => `<span>${safeValue(titleCase(capability))}</span>`).join("");
+      .map(capability => `<span>${escHtml(titleCase(capability))}</span>`).join("");
     const details = validationDetails(result);
     return `<div class="validation-result validation-${status}">
       <span class="validation-dot"></span>
-      <div><strong>${safeValue(label)}</strong><small>${safeValue(result.summary)}</small>
-        ${details ? `<small>${safeValue(details)}</small>` : ""}
+      <div><strong>${escHtml(label)}</strong><small>${escHtml(result.summary)}</small>
+        ${details ? `<small>${escHtml(details)}</small>` : ""}
         ${capabilities ? `<div class="validation-capabilities">${capabilities}</div>` : ""}
       </div>
-      <span class="validation-status">${safeValue(titleCase(status))}</span>
+      <span class="validation-status">${escHtml(titleCase(status))}</span>
     </div>`;
   }).join("");
 }
@@ -342,7 +332,7 @@ export function openDeviceEditor(device, areas, onSaved) {
     const summary = sourceMetadataSummary(source);
     const metadata = [source.provider, source.protocol, summary, sourceMetadataLabel(source)]
       .filter(Boolean).join(" · ");
-    return `<option value="${safeValue(source.id)}"${selected(source.id === selectedVideoSource)}>${safeValue(source.name)}${metadata ? ` — ${safeValue(metadata)}` : ""}</option>`;
+    return `<option value="${escHtml(source.id)}"${selected(source.id === selectedVideoSource)}>${escHtml(source.name)}${metadata ? ` — ${escHtml(metadata)}` : ""}</option>`;
   }).join("");
   const selectedSourceMissing = selectedVideoSource
     && !videoSources.some(source => source.id === selectedVideoSource);
@@ -360,7 +350,7 @@ export function openDeviceEditor(device, areas, onSaved) {
     ? "Stored securely — leave blank to keep"
     : "Camera password";
   const areaOptions = areas.filter(area => area.enabled || area.id === device?.area_id)
-    .map(area => `<option value="${safeValue(area.id)}"${selected(area.id === device?.area_id)}>${safeValue(area.name)}${area.enabled ? "" : " (disabled)"}</option>`).join("");
+    .map(area => `<option value="${escHtml(area.id)}"${selected(area.id === device?.area_id)}>${escHtml(area.name)}${area.enabled ? "" : " (disabled)"}</option>`).join("");
   const setupState = values.setupState;
   const discoveredManufacturer = device?.identity?.manufacturer || "";
   const manualManufacturerValue = values.manufacturerOverride;
@@ -382,14 +372,14 @@ export function openDeviceEditor(device, areas, onSaved) {
     wide: true,
     content: `
       <div class="form-section"><h3>Device</h3><div class="form-grid">
-        <label class="field"><span>Name</span><input name="name" required maxlength="80" value="${safeValue(device?.name || "")}" placeholder="Front door camera"></label>
+        <label class="field"><span>Name</span><input name="name" required maxlength="80" value="${escHtml(device?.name || "")}" placeholder="Front door camera"></label>
         <label class="field"><span>Area</span><select name="area_id" required><option value="">Choose an Area</option>${areaOptions}</select></label>
-        <label class="field"><span>Network address</span><input name="ip_address" inputmode="decimal" value="${safeValue(device?.ip_address || "")}" placeholder="Optional for externally driven sensors"><small>Required only when Episode connects directly to this Device.</small></label>
+        <label class="field"><span>Network address</span><input name="ip_address" inputmode="decimal" value="${escHtml(device?.ip_address || "")}" placeholder="Optional for externally driven sensors"><small>Required only when Episode connects directly to this Device.</small></label>
         <label class="field"><span>Device type</span><select name="device_type" data-device-type>
           ${physicalTypes.map(type => `<option value="${type}"${selected(deviceType === type)}>${titleCase(type)}</option>`).join("")}
         </select><small>Physical role only. Manufacturer and vendor integrations are kept separate.</small></label>
         ${editing ? `<label class="toggle-row field-span"><input type="checkbox" name="enabled"${checked(device.enabled)}><span><strong>Active</strong><small>Disable without losing historical relationships.</small></span></label>` : ""}
-        <label class="toggle-row field-span"><input type="checkbox" name="save_for_later"${checked(setupState === "needs_setup")}><span><strong>Save for later</strong><small>${safeValue(setupDescription)} It will remain visible for configuration but will not participate in new activity.</small></span></label>
+        <label class="toggle-row field-span"><input type="checkbox" name="save_for_later"${checked(setupState === "needs_setup")}><span><strong>Save for later</strong><small>${escHtml(setupDescription)} It will remain visible for configuration but will not participate in new activity.</small></span></label>
       </div></div>
 
       <div class="form-section"><h3>Credentials</h3><div class="form-grid">
@@ -401,8 +391,8 @@ export function openDeviceEditor(device, areas, onSaved) {
       <div class="form-section discovery-section">
         <div class="form-section-heading"><h3>Discover this Device</h3><p>Episode starts with one bounded ONVIF check. It reports identity and capabilities without activating vendor integrations.</p></div>
         <div class="discovery-summary" data-discovery-summary>
-          ${discoveredManufacturer ? `<strong>Manufacturer: ${safeValue(discoveredManufacturer)}</strong>` : `<span>Run discovery to see which integrations can safely be offered.</span>`}
-          <span data-discovery-detail>${editing && device?.identity?.model ? `Model: ${safeValue(device.identity.model)}` : ""}</span>
+          ${discoveredManufacturer ? `<strong>Manufacturer: ${escHtml(discoveredManufacturer)}</strong>` : `<span>Run discovery to see which integrations can safely be offered.</span>`}
+          <span data-discovery-detail>${editing && device?.identity?.model ? `Model: ${escHtml(device.identity.model)}` : ""}</span>
         </div>
         <div class="form-grid discovery-fallback hidden" data-manual-manufacturer>
           <label class="field"><span>Manufacturer (manual fallback)</span><select name="manufacturer">
@@ -428,7 +418,7 @@ export function openDeviceEditor(device, areas, onSaved) {
             </select></label>
             <label class="field"><span>Recording source</span><select name="recording_source_id">
               <option value=""${selected(!selectedVideoSource)}>Automatic (recommended)</option>
-              ${selectedSourceMissing ? `<option value="${safeValue(selectedVideoSource)}" selected>Saved source — currently unavailable</option>` : ""}
+              ${selectedSourceMissing ? `<option value="${escHtml(selectedVideoSource)}" selected>Saved source — currently unavailable</option>` : ""}
               ${videoSourceOptions}
             </select><small>Automatic uses the integration's preferred stream, or the configured manual endpoint when no discovered source is available. Pin future recordings to a discovered source here. Discovery refreshes when its integration reconnects.</small>${selectedSourceMissing ? '<small class="video-source-warning">The saved source is currently unavailable. Episode will not switch to another source automatically.</small>' : ""}</label>
           </div>`) }
@@ -478,16 +468,16 @@ export function openDeviceEditor(device, areas, onSaved) {
             <legend>RTSP fallback</legend>
             <label class="toggle-row"><input type="checkbox" name="manual_video_endpoint"${checked(values.video.manual_endpoint)}><span><strong>Use manual endpoint</strong><small>ONVIF-discovered media is preferred when available. A manual stream provides recording only; it does not provide Events or snapshots.</small></span></label>
             <div class="manual-endpoint-fields">
-              <label class="field"><span>Protocol</span><input name="video_protocol" value="${safeValue(values.video.protocol)}"></label>
+              <label class="field"><span>Protocol</span><input name="video_protocol" value="${escHtml(values.video.protocol)}"></label>
               <label class="field"><span>Port</span><input name="video_port" type="number" min="1" max="65535" value="${values.video.port || ""}"></label>
-              <label class="field"><span>Path</span><input name="video_path" value="${safeValue(values.video.path)}"></label>
+              <label class="field"><span>Path</span><input name="video_path" value="${escHtml(values.video.path)}"></label>
               <div class="manual-video-test"><button type="button" class="button button-ghost" data-test-video>Test video stream</button><small data-video-test-result>Tests the stream without saving a recording or changing the Device.</small></div>
             </div>
           </fieldset>
-          <fieldset><legend>ONVIF service</legend><label class="field"><span>Protocol</span><input name="onvif_protocol" value="${safeValue(values.onvif.protocol)}"></label><label class="field"><span>Port</span><input name="onvif_port" type="number" min="1" max="65535" value="${values.onvif.port || ""}"></label><label class="field"><span>Path</span><input name="onvif_path" value="${safeValue(values.onvif.path)}"></label><label class="field"><span>Authentication</span><select name="onvif_auth_mode"><option value="digest_wsse"${selected(values.onvif.auth_mode === "digest_wsse")}>Digest + WS-Username Token</option><option value="digest"${selected(values.onvif.auth_mode === "digest")}>Digest only</option></select></label></fieldset>
-          <fieldset><legend>ISAPI endpoint</legend><label class="field"><span>Protocol</span><input name="isapi_protocol" value="${safeValue(values.isapi.protocol)}"></label><label class="field"><span>Port</span><input name="isapi_port" type="number" min="1" max="65535" value="${values.isapi.port || ""}"></label><label class="field"><span>Path</span><input name="isapi_path" value="${safeValue(values.isapi.path)}"></label><label class="field"><span>Ignored Events</span><input name="isapi_ignore_events" value="${safeValue((values.isapi.ignore_events || []).join(", "))}"></label></fieldset>
+          <fieldset><legend>ONVIF service</legend><label class="field"><span>Protocol</span><input name="onvif_protocol" value="${escHtml(values.onvif.protocol)}"></label><label class="field"><span>Port</span><input name="onvif_port" type="number" min="1" max="65535" value="${values.onvif.port || ""}"></label><label class="field"><span>Path</span><input name="onvif_path" value="${escHtml(values.onvif.path)}"></label><label class="field"><span>Authentication</span><select name="onvif_auth_mode"><option value="digest_wsse"${selected(values.onvif.auth_mode === "digest_wsse")}>Digest + WS-Username Token</option><option value="digest"${selected(values.onvif.auth_mode === "digest")}>Digest only</option></select></label></fieldset>
+          <fieldset><legend>ISAPI endpoint</legend><label class="field"><span>Protocol</span><input name="isapi_protocol" value="${escHtml(values.isapi.protocol)}"></label><label class="field"><span>Port</span><input name="isapi_port" type="number" min="1" max="65535" value="${values.isapi.port || ""}"></label><label class="field"><span>Path</span><input name="isapi_path" value="${escHtml(values.isapi.path)}"></label><label class="field"><span>Ignored Events</span><input name="isapi_ignore_events" value="${escHtml((values.isapi.ignore_events || []).join(", "))}"></label></fieldset>
           <fieldset><legend>HCNetSDK login</legend><label class="field"><span>SDK port</span><input name="sdk_port" type="number" min="1" max="65535" value="${values.sdk.port}"></label></fieldset>
-          <fieldset><legend>Reolink API</legend><label class="field"><span>API host</span><input name="reolink_host" value="${safeValue(values.reolink.host)}" placeholder="Defaults to the Device address"><small>Optional. Overrides the Device network address.</small></label><label class="field"><span>API port</span><input name="reolink_port" type="number" min="1" max="65535" value="${values.reolink.port || ""}"></label></fieldset>
+          <fieldset><legend>Reolink API</legend><label class="field"><span>API host</span><input name="reolink_host" value="${escHtml(values.reolink.host)}" placeholder="Defaults to the Device address"><small>Optional. Overrides the Device network address.</small></label><label class="field"><span>API port</span><input name="reolink_port" type="number" min="1" max="65535" value="${values.reolink.port || ""}"></label></fieldset>
         </div>
         ${editing ? "" : `<label class="field"><span>Device ID <small>generated if empty</small></span><input name="id" maxlength="64" pattern="[a-z0-9][a-z0-9_-]*" placeholder="front-door-camera"></label>`}
       </details>`,
@@ -539,7 +529,7 @@ export function openDeviceEditor(device, areas, onSaved) {
 
   const selectedIntegrationNames = () => validationIntegrations
     .map(([key]) => {
-      const toggle = overlay.querySelector(`[data-integration="${key}"] .integration-toggle input`);
+      const toggle = overlay.querySelector(`[data-integration="${cssString(key)}"] .integration-toggle input`);
       return toggle?.checked ? key : null;
     })
     .filter(Boolean);
@@ -589,7 +579,7 @@ export function openDeviceEditor(device, areas, onSaved) {
     });
     overlay.querySelectorAll("[data-vendor-group]").forEach(group => {
       const vendor = group.dataset.vendorGroup;
-      const visible = [...overlay.querySelectorAll(`[data-integration][data-vendor="${vendor}"]`)]
+      const visible = [...overlay.querySelectorAll(`[data-integration][data-vendor="${cssString(vendor)}"]`)]
         .some(option => !option.classList.contains("hidden"));
       group.classList.toggle("hidden", !visible);
     });
@@ -607,8 +597,8 @@ export function openDeviceEditor(device, areas, onSaved) {
       ["isapi_enabled", "isapi"],
       ["reolink_events_enabled", "reolink"],
     ].some(([fieldName, integration]) => {
-      const fieldValue = form.querySelector(`[name="${fieldName}"]`);
-      const integrationToggle = form.querySelector(`[data-integration="${integration}"] .integration-toggle input`);
+      const fieldValue = form.querySelector(`[name="${cssString(fieldName)}"]`);
+      const integrationToggle = form.querySelector(`[data-integration="${cssString(integration)}"] .integration-toggle input`);
       return Boolean(fieldValue?.checked && integrationToggle?.checked);
     }) || (
       typeSelect.value === "doorbell"
@@ -638,7 +628,7 @@ export function openDeviceEditor(device, areas, onSaved) {
     const builtInIds = new Set(Object.values(integrationIds));
     const external = integrationCatalog.filter(entry => !builtInIds.has(entry.id));
     catalogExternal.innerHTML = external.length
-      ? `<strong>Installed plugins</strong><small>These plugins are visible for awareness only. Configure them through their documented integration path; they are not activated from this editor.</small>${external.map(entry => `<span><b>${safeValue(entry.name || entry.id)}</b> · ${safeValue(entry.capabilities?.join(", ") || "No published capabilities")}</span>`).join("")}`
+      ? `<strong>Installed plugins</strong><small>These plugins are visible for awareness only. Configure them through their documented integration path; they are not activated from this editor.</small>${external.map(entry => `<span><b>${escHtml(entry.name || entry.id)}</b> · ${escHtml(entry.capabilities?.join(", ") || "No published capabilities")}</span>`).join("")}`
       : "";
     catalogExternal.classList.toggle("hidden", !external.length);
   };
@@ -649,11 +639,11 @@ export function openDeviceEditor(device, areas, onSaved) {
     const onvif = validationResults.onvif || {};
     const model = onvif.details?.model;
     discoverySummary.innerHTML = manufacturer
-      ? `<strong>Manufacturer: ${safeValue(manufacturer)}</strong>`
+      ? `<strong>Manufacturer: ${escHtml(manufacturer)}</strong>`
       : `<span>Manufacturer was not identified. Choose one manually if you know it.</span>`;
     discoveryDetail.textContent = model ? `Model: ${model}` : "";
     for (const integration of ["onvif", "isapi", "reolink"]) {
-      const option = overlay.querySelector(`[data-integration="${integration}"]`);
+      const option = overlay.querySelector(`[data-integration="${cssString(integration)}"]`);
       const unsupported = validationResults[integration]?.status === "unsupported";
       option.classList.toggle("integration-support-unsupported", unsupported);
       updateIntegration(option);
@@ -761,7 +751,7 @@ export function openDeviceEditor(device, areas, onSaved) {
 
 export function confirmAreaDelete(area, onDeleted) {
   confirmDialog({
-    title: `Delete ${decodeApiText(area.name)}?`,
+    title: `Delete ${area.name}?`,
     message: "Only unused Areas can be deleted. Areas with Devices or incident history must be disabled.",
     onConfirm: async () => {
       await apiRequest(`/areas/${encodeURIComponent(area.id)}`, { method: "DELETE" });
@@ -772,7 +762,7 @@ export function confirmAreaDelete(area, onDeleted) {
 
 export function confirmDeviceDelete(device, onDeleted) {
   confirmDialog({
-    title: `Delete ${decodeApiText(device.name)}?`,
+    title: `Delete ${device.name}?`,
     message: "Only Devices without incident history can be deleted. Otherwise disable the Device to preserve its relationships.",
     onConfirm: async () => {
       await apiRequest(`/devices/${encodeURIComponent(device.id)}`, { method: "DELETE" });

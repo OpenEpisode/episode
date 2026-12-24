@@ -1,4 +1,4 @@
-import { $, $$ } from "./dom.js";
+import { $, $$, installDelegates } from "./dom.js";
 import { alerts, cancelAlertsRequest } from "./alerts.js";
 import { closeCarousel } from "./evidence-gallery.js";
 import { captureProfiles, refreshCaptureProfileNotice } from "./capture-profiles.js";
@@ -111,6 +111,12 @@ window.toggleSidebar = () => {
 
 applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "dark");
 window.addEventListener("hashchange", navigate);
+installDelegates({
+  editArea: id => window.editArea(id),
+  deleteArea: id => window.deleteArea(id),
+  editDevice: id => window.editDevice(id),
+  deleteDevice: id => window.deleteDevice(id),
+});
 startSidebar();
 window.setInterval(refreshCaptureProfileNotice, 10000);
 

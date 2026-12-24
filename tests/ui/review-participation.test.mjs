@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { realDomUrl } from "./_real-dom.mjs";
 
 process.env.TZ = "Europe/Lisbon";
 
@@ -68,7 +69,7 @@ const emptyUrl = moduleUrl(`
   export function showLoading() {}
   export function eventTitle() { return "Event"; }
 `);
-const domUrl = moduleUrl(`export function escHtml(value) { return String(value ?? ""); }`);
+const domUrl = realDomUrl;
 const formatUrl = moduleUrl(`
   export function fmt() { return "time"; }
   export function fmtBytes(value) { return String(value ?? 0); }
@@ -244,4 +245,25 @@ test("Evidence renders the selected custom range controls", async () => {
   assert.match(globalThis.activityHtml, /value="2026-09-12"/);
   assert.match(globalThis.activityHtml, /value="2026-09-14"/);
   assert.doesNotMatch(globalThis.activityHtml, /Choose a valid start/);
+});
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const assertInert = html => {
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, "nothing is double-escaped");
+};
+
+test("capture participation escapes hostile profile, class and reason values exactly once", () => {
+  const participation = {
+    allowed: false,
+    profile_id: POISON,
+    profile_name: POISON,
+    reason: POISON,
+    filtered_event_class: POISON,
+    evaluated_at: POISON,
+  };
+  assertInert(module.eventParticipationBadge(participation));
+  assertInert(module.eventParticipationNotice(participation));
+  assertInert(module.participationAttachmentNote(participation));
 });

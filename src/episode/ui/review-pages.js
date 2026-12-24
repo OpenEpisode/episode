@@ -169,9 +169,9 @@ export async function episodes(page = 1) {
                 <div class="episode-rail-item">
                   <time datetime="${escHtml(item.start_time)}">${escHtml(episodeRailTime(item.start_time))}</time>
                   <div class="episode-rail-track"><span></span></div>
-                  <a href="#episode/${item.id}" class="episode-history-card">
+                  <a href="#episode/${escHtml(item.id)}" class="episode-history-card">
                     ${covers[item.id]
-                      ? `<div class="episode-history-cover"><img src="${API}/evidence/${covers[item.id]}/thumbnail" loading="lazy" decoding="async" alt="" onerror="this.onerror=null;this.src='${API}/evidence/${covers[item.id]}/file'"></div>`
+                      ? `<div class="episode-history-cover"><img src="${API}/evidence/${encodeURIComponent(covers[item.id])}/thumbnail" loading="lazy" decoding="async" alt="" data-fallback-src="${escHtml(API)}/evidence/${encodeURIComponent(covers[item.id])}/file"></div>`
                       : '<div class="episode-history-cover episode-cover-placeholder"><img src="/logo.svg" alt=""><span>No snapshot</span></div>'}
                     <div class="episode-history-body">
                       <div class="episode-card-heading">
@@ -220,12 +220,12 @@ export {
 export async function episode(id) {
   showLoading();
   try {
-    const item = await api("/episodes/" + id);
+    const item = await api("/episodes/" + encodeURIComponent(id));
     const active = !["closed", "archived"].includes(item.state);
     const [events, evidence, currentViews, areas, devices] = await Promise.all([
-      apiAll("/episodes/" + id + "/events"),
-      apiAll("/episodes/" + id + "/evidence"),
-      active ? api("/episodes/" + id + "/current-views") : Promise.resolve([]),
+      apiAll("/episodes/" + encodeURIComponent(id) + "/events"),
+      apiAll("/episodes/" + encodeURIComponent(id) + "/evidence"),
+      active ? api("/episodes/" + encodeURIComponent(id) + "/current-views") : Promise.resolve([]),
       api("/areas?include_disabled=true"),
       api("/devices?include_disabled=true"),
     ]);
@@ -260,7 +260,7 @@ export async function episode(id) {
           <div class="table-wrap"><table>
             <thead><tr><th>Type</th><th>Device</th><th>State</th><th>Time</th><th>Source</th></tr></thead>
             <tbody>${chronologicalEvents.map(event => `
-              <tr class="clickable" onclick="location='#event/${event.id}'">
+              <tr class="clickable" data-href="#event/${escHtml(event.id)}">
                 <td>${eventBadge(event.event_type)}</td>
                 <td>${escHtml(trunc(deviceNames.get(event.device_id) || event.device_id, 24))}</td>
                 <td>${stateBadge(event.event_state)}</td>
@@ -329,13 +329,13 @@ window.applyReviewFilters = (form, view) => {
 export async function event(id) {
   showLoading();
   try {
-    const item = await api("/events/" + id);
+    const item = await api("/events/" + encodeURIComponent(id));
     const [nearbyEvidence, closest, deliveries, devices, areas] = await Promise.all([
       item.episode_id
-        ? apiAll("/episodes/" + item.episode_id + "/evidence")
+        ? apiAll("/episodes/" + encodeURIComponent(item.episode_id) + "/evidence")
         : Promise.resolve([]),
       item.episode_id
-        ? api("/events/" + id + "/closest-snapshot").catch(() => null)
+        ? api("/events/" + encodeURIComponent(id) + "/closest-snapshot").catch(() => null)
         : Promise.resolve(null),
       api("/receipts?event_id=" + encodeURIComponent(id) + "&limit=100"),
       api("/devices?include_disabled=true"),
@@ -368,7 +368,7 @@ export async function event(id) {
         )}
         <div class="review-media-frame">
           <div class="review-media-image">
-            <img src="${API}/evidence/${snapshot.id}/file" alt="Snapshot captured near this Event">
+            <img src="${API}/evidence/${encodeURIComponent(snapshot.id)}/file" alt="Snapshot captured near this Event">
             ${box ? `<svg id="event-bbox-overlay" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Detection region">
               <rect x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}"></rect>
             </svg>` : ""}
@@ -378,7 +378,7 @@ export async function event(id) {
           <span>${targetBadge || "Closest visual evidence from this Device"}</span>
           <nav>
             ${snapshotIndex >= 0 ? `<button type="button" onclick="showCarousel(null, ${snapshotIndex})">Open slideshow</button>` : ""}
-            <a href="#evidence/${snapshot.id}">Evidence details</a>
+            <a href="#evidence/${escHtml(snapshot.id)}">Evidence details</a>
           </nav>
         </footer>
       </article>`;
@@ -401,7 +401,7 @@ export async function event(id) {
       ${sectionHeading("file", "Original deliveries", "Raw inputs that contributed to this normalized Event", `<span class="review-section-count">${deliveries.length}</span>`)}
       <div class="resource-list">${deliveries.map(delivery => `
         <div class="resource-row event-delivery-row">
-          <div class="resource-main"><strong>${escHtml(delivery.source)}</strong><span>${titleCase(delivery.transport || "unknown")} transport · received ${fmt(delivery.received_at)}</span></div>
+          <div class="resource-main"><strong>${escHtml(delivery.source)}</strong><span>${escHtml(titleCase(delivery.transport || "unknown"))} transport · received ${fmt(delivery.received_at)}</span></div>
           ${stateBadge(delivery.status)}
           ${delivery.has_artifact
             ? `<button class="button button-ghost" type="button" onclick="openEventDelivery(${eventDeliveries.findIndex(candidate => candidate.id === delivery.id)})">View original</button>`
@@ -542,7 +542,7 @@ export async function evidence(deviceId, page = 1, parameters = new URLSearchPar
 export async function evidenceDetail(id) {
   showLoading();
   try {
-    const item = await api("/evidence/" + id);
+    const item = await api("/evidence/" + encodeURIComponent(id));
     const isVideo = isPlayableVideoEvidence(item);
     const isImage = item.mime_type?.startsWith("image/");
     const isText = item.mime_type?.startsWith("text/") || item.mime_type === "application/xml";
@@ -551,13 +551,13 @@ export async function evidenceDetail(id) {
     const associationPromise = (async () => {
       if (!expired && isImage && item.episode_id) {
         try {
-          const closest = await api("/evidence/" + id + "/closest-event");
+          const closest = await api("/evidence/" + encodeURIComponent(id) + "/closest-event");
           if (closest?.event) return closest;
         } catch {}
       }
       if (!item.event_id) return null;
       try {
-        const event = await api("/events/" + item.event_id);
+        const event = await api("/events/" + encodeURIComponent(item.event_id));
         return {
           event,
           bounding_box: event.metadata?.bounding_box || null,
@@ -568,10 +568,10 @@ export async function evidenceDetail(id) {
       }
     })();
     const peersPromise = !expired && (isImage || isVideo) && item.episode_id
-      ? apiAll("/episodes/" + item.episode_id + "/evidence")
+      ? apiAll("/episodes/" + encodeURIComponent(item.episode_id) + "/evidence")
       : Promise.resolve([item]);
     const textPromise = !expired && isText
-      ? apiBlob("/evidence/" + item.id + "/file").then(blob => blob.text()).catch(() => "")
+      ? apiBlob("/evidence/" + encodeURIComponent(item.id) + "/file").then(blob => blob.text()).catch(() => "")
       : Promise.resolve("");
     const [devices, areas, association, peers, textContent] = await Promise.all([
       api("/devices?include_disabled=true"),
@@ -604,7 +604,7 @@ export async function evidenceDetail(id) {
       </div>`;
     } else if (isImage) {
       media = `<div class="review-media-image">
-        <img src="${API}/evidence/${item.id}/file" alt="Preserved ${escHtml(titleCase(item.evidence_type))}">
+        <img src="${API}/evidence/${encodeURIComponent(item.id)}/file" alt="Preserved ${escHtml(titleCase(item.evidence_type))}">
         ${box ? `<svg id="evidence-bbox-overlay" viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Detection region">
           <rect x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}"></rect>
         </svg>` : ""}
@@ -644,9 +644,9 @@ export async function evidenceDetail(id) {
     }
 
     const breadcrumbs = ['<a href="#evidence">Evidence</a>'];
-    if (item.event_id) breadcrumbs.push(`<a href="#event/${item.event_id}">Activity</a>`);
-    if (item.episode_id) breadcrumbs.push(`<a href="#episode/${item.episode_id}">Episode</a>`);
-    breadcrumbs.push(`<span>${trunc(item.evidence_type, 24)}</span>`);
+    if (item.event_id) breadcrumbs.push(`<a href="#event/${escHtml(item.event_id)}">Activity</a>`);
+    if (item.episode_id) breadcrumbs.push(`<a href="#episode/${escHtml(item.episode_id)}">Episode</a>`);
+    breadcrumbs.push(`<span>${escHtml(trunc(item.evidence_type, 24))}</span>`);
     showContent(`
       <div class="breadcrumbs">${breadcrumbs.map((crumb, index) => `${index ? ' <span class="sep">›</span> ' : ""}${crumb}`).join("")}</div>
       <header class="review-detail-hero evidence-detail-header">
@@ -697,8 +697,8 @@ export async function evidenceDetail(id) {
           ${expired ? "" : `<nav>
             ${peerIndex >= 0 && (isImage || isVideo) ? '<button id="evidence-open-viewer" type="button">Open viewer</button>' : ""}
             ${isHlsEvidence(item)
-              ? `<a href="${API}/recordings/${item.id}/manifest.json" download>Download component manifest</a>`
-              : `<a href="${API}/evidence/${item.id}/file" download>${interruption ? "Download partial data" : "Download file"}</a>`}
+              ? `<a href="${API}/recordings/${encodeURIComponent(item.id)}/manifest.json" download>Download component manifest</a>`
+              : `<a href="${API}/evidence/${encodeURIComponent(item.id)}/file" download>${interruption ? "Download partial data" : "Download file"}</a>`}
           </nav>`}
         </footer>
       </section>

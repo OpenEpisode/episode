@@ -21,6 +21,7 @@ const {
   episodeStateBadge,
   episodeTriggerBadge,
   eventBadge,
+  eventSourceBadges,
   pageControls,
   pageHeader,
   sectionHeading,
@@ -121,4 +122,38 @@ test("pagination exposes bounded older and newer navigation", () => {
   const controls = pageControls("#episodes", 2, 48, true);
   assert.match(controls, /href="#episodes\?page=1"/);
   assert.match(controls, /href="#episodes\?page=3"/);
+});
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const assertInert = html => {
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, "nothing is double-escaped");
+};
+
+test("shared components escape hostile values for their contexts exactly once", () => {
+  for (const html of [
+    stateBadge(POISON),
+    episodeStateBadge(POISON),
+    eventBadge(POISON),
+    episodeTriggerBadge(POISON),
+    sourceBadges([POISON, { kind: POISON, name: POISON, id: POISON, source: POISON }]),
+    eventSourceBadges({ origins: [{ kind: POISON, id: POISON, name: POISON, source: POISON }] }),
+    eventSourceBadges({ sources: [POISON] }),
+    pageHeader({ eyebrow: POISON, title: POISON, description: POISON }),
+    detailMetric("clock", POISON, POISON),
+    sectionHeading("clock", POISON, POISON),
+  ]) assertInert(html);
+});
+
+test("detailMetric and pageControls refuse script-bearing and attribute-breaking targets", () => {
+  const metric = detailMetric("clock", "Label", "Value", "javascript:alert(1)");
+  assert.doesNotMatch(metric, /javascript:/i);
+  assert.match(metric, /href="#"/);
+  assert.match(detailMetric("clock", "L", "V", "#event/abc&x=1"), /href="#event\/abc&amp;x=1"/);
+
+  const controls = pageControls(`#activity?q=${POISON}`, 2, 10, true);
+  assertInert(controls);
+  assert.match(controls, /Newer/);
+  assert.match(controls, /Older/);
 });

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { realDomUrl } from "./_real-dom.mjs";
 
 const moduleUrl = source =>
   "data:text/javascript;base64," + Buffer.from(source).toString("base64");
-const domUrl = moduleUrl('export const escHtml = value => String(value).replaceAll("<", "&lt;").replaceAll(">", "&gt;");');
+const domUrl = realDomUrl;
 const apiUrl = moduleUrl("export async function api(path) { return globalThis.__currentViewsApi(path); }");
 const mediaUrl = moduleUrl("export function attachMediaSource() { return () => {}; }");
 const source = await readFile(
@@ -166,4 +167,18 @@ test("transient empty views during finalizing preserve the player until closure"
     globalThis.window = previousWindow;
     globalThis.document = previousDocument;
   }
+});
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const assertInert = html => {
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, "nothing is double-escaped");
+};
+
+test("current views escape hostile device, summary and media values exactly once", () => {
+  assertInert(renderCurrentViews([
+    { device_id: POISON, device_name: POISON, mode: "snapshot", image_url: `/api/v1/preview?x=${POISON}`, summary: POISON },
+    { device_id: `b${POISON}`, device_name: POISON, mode: POISON, summary: POISON },
+  ]));
 });

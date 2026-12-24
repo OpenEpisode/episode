@@ -28,7 +28,7 @@ function selectedSet(selectedIds, cameras) {
 }
 
 function cameraItem(device, selectedIds) {
-  const id = escHtml(device.id);
+  const id = device.id;
   const selected = selectedIds.has(device.id);
   const status = cameraStatus(device.state);
   const offline = status === "offline";
@@ -38,9 +38,9 @@ function cameraItem(device, selectedIds) {
   return `
     <label
       class="${classes.join(" ")}"
-      data-cam-id="${id}"
+      data-cam-id="${escHtml(id)}"
       title="${escHtml(device.name)}${modelLabel(device) ? " · " + escHtml(modelLabel(device)) : ""}">
-      <input class="tl-cam-toggle" type="checkbox" data-cam-toggle="${id}"${selected ? " checked" : ""} aria-label="Include ${escHtml(device.name)} in timeline">
+      <input class="tl-cam-toggle" type="checkbox" data-cam-toggle="${escHtml(id)}"${selected ? " checked" : ""} aria-label="Include ${escHtml(device.name)} in timeline">
       <span class="tl-cam-thumb">
         <img class="tl-cam-img" alt="" loading="lazy" decoding="async">
         <span class="status-indicator ${operationalIndicator(device.state)}" aria-label="${escHtml(titleCase(device.state))}"></span>
@@ -71,7 +71,7 @@ async function loadThumbnail(img, deviceId) {
   try {
     const items = await api(`/evidence?device_id=${encodeURIComponent(deviceId)}&evidence_type=snapshot&limit=1`);
     if (Array.isArray(items) && items[0]?.id && !img.dataset.failed) {
-      img.src = `${API}/evidence/${items[0].id}/thumbnail`;
+      img.src = `${API}/evidence/${encodeURIComponent(items[0].id)}/thumbnail`;
     }
   } catch {
     img.dataset.failed = "1";

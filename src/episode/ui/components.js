@@ -1,4 +1,4 @@
-import { escHtml } from "./dom.js";
+import { escHtml, safeUrl } from "./dom.js";
 import { plural } from "./format.js";
 
 function badgeClass(value) {
@@ -76,7 +76,7 @@ export function detailMetric(icon, label, value, href = "") {
   const content = `<svg><use href="icons.svg#${icon}"></use></svg>
     <span><small>${escHtml(label)}</small><strong>${escHtml(value)}</strong></span>`;
   return href
-    ? `<a class="review-detail-metric" href="${escHtml(href)}">${content}</a>`
+    ? `<a class="review-detail-metric" href="${escHtml(safeUrl(href))}">${content}</a>`
     : `<div class="review-detail-metric">${content}</div>`;
 }
 
@@ -96,11 +96,11 @@ export function pageControls(base, page, itemCount, hasNext) {
   const href = target => `${base}${separator}page=${target}`;
   return `<nav class="pagination" aria-label="Page navigation">
     ${page > 1
-      ? `<a class="button button-ghost" href="${href(page - 1)}">\u2190 Newer</a>`
+      ? `<a class="button button-ghost" href="${escHtml(href(page - 1))}">\u2190 Newer</a>`
       : '<span class="button button-ghost pagination-disabled">\u2190 Newer</span>'}
     <span class="pagination-summary">Page ${page} \u00b7 ${plural(itemCount, "item")}</span>
     ${hasNext
-      ? `<a class="button button-ghost" href="${href(page + 1)}">Older \u2192</a>`
+      ? `<a class="button button-ghost" href="${escHtml(href(page + 1))}">Older \u2192</a>`
       : '<span class="button button-ghost pagination-disabled">Older \u2192</span>'}
   </nav>`;
 }

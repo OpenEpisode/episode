@@ -51,7 +51,7 @@ function renderRecordingCoverage(model, deviceNames) {
           ${recordings.map(recording => {
             const left = Math.max(0, (recording.bounds.start - model.start) / duration * 100);
             const width = Math.max(1.5, (recording.bounds.end - recording.bounds.start) / duration * 100);
-            return `<button type="button" class="coverage-segment" data-media-id="${recording.id}"
+            return `<button type="button" class="coverage-segment" data-media-id="${escHtml(recording.id)}"
               style="left:${left}%;width:${Math.min(width, 100 - left)}%"
               title="${fmtTime(recording.bounds.start)}–${fmtTime(recording.bounds.end)}"></button>`;
           }).join("")}
@@ -90,20 +90,20 @@ function renderTimelineEvent(entry) {
   const eventLabel = `${entry.title} at ${fmtTime(entry.start)}`;
   const summary = [duration, context].filter(Boolean).join(" · ");
   return `<div class="timeline-event-item timeline-entry-${eventMarkerClass(entry)}"
-      data-timeline-id="${entry.id}" data-event-id="${entry.event.id}">
+      data-timeline-id="${escHtml(entry.id)}" data-event-id="${escHtml(entry.event.id)}">
     <button type="button" class="timeline-moment timeline-event-select"
-        data-moment-id="${entry.id}" aria-label="${escHtml(eventLabel)}">
+        data-moment-id="${escHtml(entry.id)}" aria-label="${escHtml(eventLabel)}">
       <strong>${escHtml(entry.title)}</strong>
       ${summary ? `<span>${escHtml(summary)}</span>` : ""}
     </button>
     ${source ? `<div class="timeline-event-source">${source}</div>` : ""}
     <details class="timeline-details">
       <summary>Details</summary>
-      <div>${titleCase(entry.event.event_state || "Unknown")}</div>
+      <div>${escHtml(titleCase(entry.event.event_state || "Unknown"))}</div>
       ${lockName ? `<div>Lock: ${escHtml(lockName)}</div>` : ""}
       ${unlockMethod ? `<div>Method: ${escHtml(unlockMethod)}</div>` : ""}
-      ${entry.event.metadata?.unlock_outcome ? `<div>Outcome: ${titleCase(entry.event.metadata.unlock_outcome)}</div>` : ""}
-      <a href="#event/${entry.event.id}">Open Event</a>
+      ${entry.event.metadata?.unlock_outcome ? `<div>Outcome: ${escHtml(titleCase(entry.event.metadata.unlock_outcome))}</div>` : ""}
+      <a href="#event/${escHtml(entry.event.id)}">Open Event</a>
     </details>
   </div>`;
 }
@@ -119,7 +119,7 @@ function renderTimelineEventMoment(moment, deviceNames) {
     ? `<span>${moment.entries.length} observations</span>`
     : "";
   return `<div class="timeline-entry timeline-entry-event-moment timeline-entry-${momentMarkerClass(moment)}"
-      data-timeline-group-id="${moment.id}">
+      data-timeline-group-id="${escHtml(moment.id)}">
     <time datetime="${new Date(moment.start).toISOString()}">${fmtTime(moment.start)}</time>
     <span class="timeline-marker"></span>
     <div class="timeline-entry-content">
@@ -137,16 +137,16 @@ function renderTimelineEventMoment(moment, deviceNames) {
 function renderTimelineSnapshot(entry, deviceNames) {
   const relatedTitle = entry.relatedEvent ? eventTitle(entry.relatedEvent) : "";
   const expired = entry.item.availability === "expired";
-  return `<div class="timeline-entry timeline-entry-snapshot" data-timeline-id="${entry.id}">
+  return `<div class="timeline-entry timeline-entry-snapshot" data-timeline-id="${escHtml(entry.id)}">
     <time datetime="${new Date(entry.start).toISOString()}">${fmtTime(entry.start)}</time>
     <span class="timeline-marker"></span>
     <div class="timeline-entry-content">
       <button type="button" class="timeline-moment timeline-snapshot-moment"
-          data-moment-id="${entry.id}" data-snapshot-id="${entry.item.id}">
+          data-moment-id="${escHtml(entry.id)}" data-snapshot-id="${escHtml(entry.item.id)}">
         ${expired
           ? '<span class="timeline-snapshot-expired">Expired</span>'
-          : `<img src="${API}/evidence/${entry.item.id}/thumbnail" loading="lazy" decoding="async" alt=""
-              onerror="this.onerror=null;this.src='${API}/evidence/${entry.item.id}/file'">`}
+          : `<img src="${API}/evidence/${encodeURIComponent(entry.item.id)}/thumbnail" loading="lazy" decoding="async" alt=""
+              data-fallback-src="${API}/evidence/${encodeURIComponent(entry.item.id)}/file">`}
         <span class="timeline-snapshot-copy">
           <strong>${expired ? "Expired snapshot" : "Snapshot"}</strong>
           <span>${escHtml(trunc(deviceLabel(entry.deviceId, deviceNames), 28))}</span>
@@ -183,11 +183,11 @@ function renderMediaTabs(model, timelapseDevices, deviceNames) {
     counts.set(recording.device_id, (counts.get(recording.device_id) || 0) + 1);
   }
   const recordingTabs = model.recordings.map(recording => `
-    <button type="button" class="media-tab" data-media-id="${recording.id}">
+    <button type="button" class="media-tab" data-media-id="${escHtml(recording.id)}">
       <span class="media-tab-dot"></span>${escHtml(recordingLabel(recording, counts, deviceNames))}
     </button>`).join("");
   const timelapseTabs = timelapseDevices.map(deviceId => `
-    <button type="button" class="media-tab media-tab-secondary" data-timelapse-device="${deviceId}">
+    <button type="button" class="media-tab media-tab-secondary" data-timelapse-device="${escHtml(deviceId)}">
       Timelapse · ${escHtml(trunc(deviceLabel(deviceId, deviceNames), 22))}
     </button>`).join("");
   return recordingTabs || timelapseTabs
@@ -387,7 +387,7 @@ export function activateEpisodeWorkspace(model, episode, deviceNames = new Map()
     const box = event?.metadata?.bounding_box;
     stage.innerHTML = `<div class="episode-snapshot-stage">
       <div class="episode-snapshot-frame">
-        <img src="${API}/evidence/${snapshot.id}/file" alt="">
+        <img src="${API}/evidence/${encodeURIComponent(snapshot.id)}/file" alt="">
         ${box ? `<svg viewBox="0 0 1 1" preserveAspectRatio="none" aria-label="Detection region">
           <rect x="${box.x}" y="${box.y}" width="${box.width}" height="${box.height}"></rect>
         </svg>` : ""}

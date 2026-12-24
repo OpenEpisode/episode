@@ -16,7 +16,12 @@ const apiUrl = moduleUrl(`
     return {};
   }
 `);
-const domUrl = moduleUrl("export function $(selector) { return globalThis.sidebarElements[selector]; }");
+const domUrl = moduleUrl(`
+  export function $(selector) { return globalThis.sidebarElements[selector]; }
+  export function escHtml(value) {
+    return String(value ?? "").replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
+  }
+`);
 const formatUrl = moduleUrl(`
   export function plural(value, label) { return value + " " + label + (value === 1 ? "" : "s"); }
   export function trunc(value) { return value; }
@@ -77,4 +82,14 @@ test("sidebar alert polling updates desktop and mobile affordances", async () =>
   await module.updateSidebarAlerts();
   assert.equal(globalThis.sidebarElements["#sidebar-alerts"].innerHTML, "");
   assert.match(globalThis.sidebarElements["#mobile-alert-status"].className, /hidden/);
+});
+
+test("recent Episodes escape the id and area once for their HTML contexts", async () => {
+  const { recentEpisodesView } = module;
+  const html = recentEpisodesView([
+    { id: `a"><script>alert(1)</script>`, state: "closed", primary_area_id: `Tom & <b>Jerry</b>` },
+  ]);
+  assert.doesNotMatch(html, /<script|<b>/);
+  assert.match(html, /href="#episode\/a&quot;&gt;&lt;script&gt;alert\(1\)&lt;\/script&gt;"/);
+  assert.match(html, /Tom &amp; &lt;b&gt;Jerry&lt;\/b&gt;/);
 });

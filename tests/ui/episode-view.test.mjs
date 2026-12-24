@@ -313,3 +313,72 @@ test("keeps a video detection alive through related snapshot observations", () =
   assert.equal(timeline.detectionForMoment(tracks, "camera", 15000)?.id, "camera-detection");
   assert.equal(timeline.detectionForMoment(tracks, "camera", 17000), null);
 });
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const KEEP = new Set(["timestamp", "event_type", "evidence_type", "start_time", "end_time", "last_event_time"]);
+const poisonText = (value, key = "") => {
+  if (typeof value === "string") return KEEP.has(key) ? value : value + POISON;
+  if (Array.isArray(value)) return value.map(item => poisonText(item, key));
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, poisonText(item, name)]));
+  }
+  return value;
+};
+
+test("Episode workspace escapes hostile Event, Evidence and Device text exactly once", () => {
+  const episode = poisonText({
+    id: "episode-1", primary_area_id: "yard",
+    start_time: "2026-08-10T12:08:40Z", end_time: "2026-08-10T12:10:00Z",
+  });
+  const events = poisonText([
+    {
+      id: "unlock", timestamp: "2026-08-10T12:08:58Z", device_id: "doorbell", event_type: "door_access",
+      event_state: "active", sources: ["hikvision:sdk"], title: "Door unlock record",
+      metadata: { sdk_event_name: "unlock_record", lock_name: "Door1", unlock_method: "householder", unlock_outcome: "not_reported" },
+    },
+    {
+      id: "human", timestamp: "2026-08-10T12:09:11Z", device_id: "camera", event_type: "human_detection",
+      event_state: "active", sources: ["hikvision:isapi"], title: "Human detected",
+      metadata: { label: "x" },
+    },
+  ]);
+  const evidence = poisonText([
+    { id: "rec", timestamp: "2026-08-10T12:08:47Z", device_id: "camera", evidence_type: "recording", metadata: { duration_seconds: 56 } },
+    { id: "snap", timestamp: "2026-08-10T12:09:11Z", device_id: "camera", evidence_type: "snapshot", metadata: { origin: "ftp" } },
+  ]);
+  const names = new Map([[events[0].device_id, POISON], [events[1].device_id, POISON]]);
+  const { html } = renderEpisodeWorkspace(episode, events, evidence, [], names);
+  assert.ok(html.length > 200, "the workspace rendered");
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html.replace(/\sonerror="[^"]*"/g, ""), /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, "nothing is double-escaped");
+  assert.match(html, /Outcome: /, "the unlock outcome row rendered");
+});
+
+test("Episode workspace stays inert when Event types and states are hostile too", () => {
+  const DATES_ONLY = new Set(["timestamp", "start_time", "end_time", "last_event_time"]);
+  const poisonAll = (value, key = "") => {
+    if (typeof value === "string") return DATES_ONLY.has(key) ? value : value + POISON;
+    if (Array.isArray(value)) return value.map(item => poisonAll(item, key));
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, poisonAll(item, name)]));
+    }
+    return value;
+  };
+  const episode = poisonAll({ id: "ep", primary_area_id: "yard", start_time: "2026-08-10T12:08:40Z", end_time: "2026-08-10T12:10:00Z" });
+  const events = poisonAll([
+    { id: "u", timestamp: "2026-08-10T12:08:58Z", device_id: "doorbell", event_type: "door_access", event_state: "active",
+      sources: ["s"], title: "Unlock", metadata: { sdk_event_name: "unlock_record", lock_name: "D", unlock_method: "m", unlock_outcome: "o" } },
+    { id: "h", timestamp: "2026-08-10T12:09:11Z", device_id: "camera", event_type: "human_detection", event_state: "active",
+      sources: ["s"], title: "Human", metadata: {} },
+  ]);
+  const evidence = poisonAll([
+    { id: "r", timestamp: "2026-08-10T12:08:47Z", device_id: "camera", evidence_type: "recording", metadata: { duration_seconds: 5 } },
+    { id: "s", timestamp: "2026-08-10T12:09:11Z", device_id: "camera", evidence_type: "snapshot", metadata: { origin: "ftp" } },
+  ]);
+  const { html } = renderEpisodeWorkspace(episode, events, evidence, [], new Map());
+  assert.ok(html.length > 100, "the workspace rendered");
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html.replace(/\sonerror="[^"]*"/g, ""), /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, "nothing is double-escaped");
+});

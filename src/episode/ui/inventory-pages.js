@@ -7,7 +7,7 @@ import {
 } from "./components.js";
 import { closeDialog, confirmDialog, notify } from "./dialogs.js";
 import { describeDeviceEventFilter, deviceEventFilterBadge } from "./event-filter.js";
-import { escHtml } from "./dom.js";
+import { classToken, escHtml } from "./dom.js";
 import { fmtBytes, fmtShort, plural, titleCase } from "./format.js";
 import { eventTitle } from "./timeline.js";
 import {
@@ -41,7 +41,7 @@ export function operationalIndicator(state) {
 }
 
 export function operationalBadge(state) {
-  return `<span class="badge badge-${state}">${titleCase(state)}</span>`;
+  return `<span class="badge badge-${classToken(state)}">${escHtml(titleCase(state))}</span>`;
 }
 
 function videoSourceFacts(source) {
@@ -88,7 +88,7 @@ function capabilityBadges(capabilities) {
 
 function integrationBadges(integrations) {
   return (integrations || [])
-    .map(integration => `<span class="badge badge-${integration.state}">${titleCase(integration.type)}</span>`)
+    .map(integration => `<span class="badge badge-${classToken(integration.state)}">${escHtml(titleCase(integration.type))}</span>`)
     .join(" ");
 }
 
@@ -415,8 +415,8 @@ export async function devices() {
               ? '<span class="badge badge-warning">Needs setup</span>'
               : integrationBadges(device.integrations) || '<span class="meta">No integrations</span>'}</div>
             <div class="resource-actions">
-              <button class="icon-button" onclick="editDevice('${escHtml(device.id)}')" aria-label="Edit ${escHtml(device.name || device.id)}">Edit</button>
-              <button class="icon-button danger-text" onclick="deleteDevice('${escHtml(device.id)}')" aria-label="Delete ${escHtml(device.name || device.id)}">Delete</button>
+              <button class="icon-button" data-action="editDevice" data-id="${escHtml(device.id)}" aria-label="Edit ${escHtml(device.name || device.id)}">Edit</button>
+              <button class="icon-button danger-text" data-action="deleteDevice" data-id="${escHtml(device.id)}" aria-label="Delete ${escHtml(device.name || device.id)}">Delete</button>
             </div>
           </div>`;
         }).join("")}
@@ -470,8 +470,8 @@ export async function deviceView(id) {
         <div class="review-detail-controls">
           <div class="review-detail-badges"><span class="badge badge-neutral">${escHtml(titleCase(item.device_type))}</span>${item.setup_state === "needs_setup" ? '<span class="badge badge-warning">Needs setup</span>' : ""}${operationalBadge(item.state)}</div>
           <div class="page-actions">
-            <button class="button button-ghost" onclick="editDevice('${escHtml(item.id)}')">Edit Device</button>
-            <button class="button button-ghost danger-text" onclick="deleteDevice('${escHtml(item.id)}')">Delete</button>
+            <button class="button button-ghost" data-action="editDevice" data-id="${escHtml(item.id)}">Edit Device</button>
+            <button class="button button-ghost danger-text" data-action="deleteDevice" data-id="${escHtml(item.id)}">Delete</button>
           </div>
         </div>
         <div class="review-detail-metrics">
@@ -481,7 +481,7 @@ export async function deviceView(id) {
           ${detailMetric("system", "Integrations", plural(item.integrations.length, "connection"))}
         </div>
       </header>
-      ${item.setup_state === "needs_setup" ? `<div class="notice notice-warning"><div><strong>This Device is saved for later</strong><span>It remains visible for configuration, but its Events cannot open Episodes and it will not join new recordings until setup is completed.</span></div><button class="button button-ghost" onclick="editDevice('${escHtml(item.id)}')">Finish setup</button></div>` : ""}
+      ${item.setup_state === "needs_setup" ? `<div class="notice notice-warning"><div><strong>This Device is saved for later</strong><span>It remains visible for configuration, but its Events cannot open Episodes and it will not join new recordings until setup is completed.</span></div><button class="button button-ghost" data-action="editDevice" data-id="${escHtml(item.id)}">Finish setup</button></div>` : ""}
       <div class="device-detail-overview section">
         <section class="review-panel">
           ${sectionHeading("devices", "Identity and capture", manufacturerModel)}
@@ -532,7 +532,7 @@ export async function deviceView(id) {
         ${sectionHeading("activity", "Recent activity", "Latest normalized Events from this Device", `<a class="review-section-link" href="#activity?device_id=${encodeURIComponent(item.id)}">View all Activity</a>`)}
         ${activity.length ? `<div class="table-wrap"><table>
           <thead><tr><th>Event</th><th>Source</th><th>Time</th><th>Episode</th></tr></thead>
-          <tbody>${activity.map(event => `<tr class="clickable" onclick="location='#event/${event.id}'">
+          <tbody>${activity.map(event => `<tr class="clickable" data-href="#event/${escHtml(event.id)}">
             <td><strong>${escHtml(eventTitle(event))}</strong></td>
             <td>${eventSourceBadges(event)}</td><td>${fmtShort(event.timestamp)}</td>
             <td>${event.episode_id ? `<a href="#episode/${escHtml(event.episode_id)}" onclick="event.stopPropagation()">Open Episode</a>` : '<span class="meta">Unassigned</span>'}</td>
@@ -578,10 +578,10 @@ export async function areas() {
         const members = devicesList.filter(device => device.area_id === area.id);
         return `<div class="resource-row area-row ${area.enabled ? "" : "resource-disabled"}">
           <span class="status-indicator ${area.enabled ? "online" : "idle"}"></span>
-          <div class="resource-main"><strong>${area.name}</strong><span>${area.location || "No location description"}</span></div>
+          <div class="resource-main"><strong>${escHtml(area.name)}</strong><span>${escHtml(area.location || "No location description")}</span></div>
           <div class="resource-context">${plural(members.length, "Device")}</div>
-          <div class="resource-links">${members.slice(0, 3).map(device => `<a href="#device/${device.id}">${device.name || device.id}</a>`).join("")}${members.length > 3 ? `<span>+${members.length - 3}</span>` : ""}</div>
-          <div class="resource-actions"><button class="icon-button" onclick="editArea('${area.id}')">Edit</button><button class="icon-button danger-text" onclick="deleteArea('${area.id}')">Delete</button></div>
+          <div class="resource-links">${members.slice(0, 3).map(device => `<a href="#device/${escHtml(device.id)}">${escHtml(device.name || device.id)}</a>`).join("")}${members.length > 3 ? `<span>+${members.length - 3}</span>` : ""}</div>
+          <div class="resource-actions"><button class="icon-button" data-action="editArea" data-id="${escHtml(area.id)}">Edit</button><button class="icon-button danger-text" data-action="deleteArea" data-id="${escHtml(area.id)}">Delete</button></div>
         </div>`;
       }).join("")}</div>`}`);
   } catch (error) {
@@ -626,7 +626,7 @@ function renderRetentionSettings(retention) {
       </label>
       <label class="field system-retention-days">
         <span>Retention period (days)</span>
-        <input name="retention_days" type="number" min="1" max="3650" required value="${retention.retention_days}">
+        <input name="retention_days" type="number" min="1" max="3650" required value="${Number(retention.retention_days)}">
       </label>
       <button type="submit" class="button button-primary system-retention-save">Save retention</button>
       ${retention.policy_state === "unconfirmed" ? '<div class="field-span notice notice-warning"><strong>Retention policy not yet confirmed</strong><span>The 30-day default is already active and removes eligible material; confirm it or choose another period.</span></div>' : ""}
@@ -656,7 +656,7 @@ function renderEpisodeLifecycleSettings(settings = {}) {
     <form class="system-lifecycle-form" onsubmit="saveEpisodeLifecycle(this); return false">
       <label class="field system-lifecycle-window">
         <span>Continuation window (seconds)</span>
-        <input name="quiescent_grace_seconds" type="number" min="${minimum}" max="${maximum}" required value="${grace}">
+        <input name="quiescent_grace_seconds" type="number" min="${Number(minimum)}" max="${Number(maximum)}" required value="${Number(grace)}">
         <small>Recordings stay active during this brief Area-level window after the Device activity window expires. A new active Event continues the same Episode.</small>
       </label>
       <button type="submit" class="button button-primary system-lifecycle-save">Save Episode setting</button>
@@ -692,7 +692,7 @@ function systemOverview(diagnostics, services, filesystemLabel, installationSett
       </div>`
     : "";
   return `<dl class="detail-facts section system-summary-facts">
-      <div><dt>Version</dt><dd>v${status.version}</dd></div>
+      <div><dt>Version</dt><dd>v${escHtml(status.version)}</dd></div>
       <div><dt>Active recordings</dt><dd>${status.active_recordings}</dd></div>
       <div><dt>Integrations</dt><dd>${status.integrations.healthy}/${status.integrations.total} healthy</dd></div>
       <div><dt>Episode data</dt><dd>${storageSizeLabel(diagnostics.storage)}</dd></div>

@@ -1,5 +1,5 @@
 import { API } from "./api.js";
-import { escHtml } from "./dom.js";
+import { escHtml, safeUrl } from "./dom.js";
 import { fmt, titleCase } from "./format.js";
 
 const PREVIEW_LIMIT = 1024 * 1024;
@@ -137,8 +137,9 @@ async function renderDelivery() {
   viewer.querySelector("#delivery-viewer-prev").disabled = deliveries.length < 2;
   viewer.querySelector("#delivery-viewer-next").disabled = deliveries.length < 2;
 
-  const artifactUrl = delivery.artifact_url
-    || `${API}/receipts/${encodeURIComponent(delivery.id)}/artifact`;
+  const artifactUrl = safeUrl(
+    delivery.artifact_url || `${API}/receipts/${encodeURIComponent(delivery.id)}/artifact`,
+  );
   const download = viewer.querySelector("#delivery-viewer-download");
   download.href = artifactUrl;
   viewer.querySelector("#delivery-viewer-facts").innerHTML = `

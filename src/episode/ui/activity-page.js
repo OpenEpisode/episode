@@ -112,7 +112,7 @@ export async function activity(deviceId, page = 1, parameters = new URLSearchPar
               <div class="activity-marker"><span></span></div>
               <div class="activity-entry-body">
                 <div class="activity-entry-heading">
-                  <div><h3><a href="#event/${event.id}">${escHtml(eventTitle(event))}</a></h3>
+                  <div><h3><a href="#event/${escHtml(event.id)}">${escHtml(eventTitle(event))}</a></h3>
                     ${eventParticipationBadge(event.participation)}
                     <div class="activity-context">
                       <span title="Device"><svg><use href="icons.svg#devices"></use></svg><span><small>Device</small><strong>${escHtml(deviceName)}</strong></span></span>
@@ -123,9 +123,9 @@ export async function activity(deviceId, page = 1, parameters = new URLSearchPar
                 <div class="activity-entry-footer">
                   <div>${eventSourceBadges(event)}</div>
                   <div class="activity-entry-actions">
-                    <a href="#event/${event.id}">Inspect Event</a>
+                    <a href="#event/${escHtml(event.id)}">Inspect Event</a>
                     ${event.episode_id
-                      ? `<a href="#episode/${event.episode_id}">Open Episode</a>`
+                      ? `<a href="#episode/${escHtml(event.episode_id)}">Open Episode</a>`
                       : '<span class="association-warning">Not linked to an Episode</span>'}
                   </div>
                 </div>

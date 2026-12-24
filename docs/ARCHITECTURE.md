@@ -703,6 +703,30 @@ provides direct traceability, while artifact bytes remain on the separate
 artifact download route. Transport and concise outcome reason are projected as
 first-class fields without removing the underlying diagnostic metadata.
 
+## Browser UI escaping
+
+The API returns values exactly as stored. `api()`, `apiAll()` and `apiRequest()`
+in `src/episode/ui/api.js` never escape, so a name such as `Tom & Jerry` reaches
+the page, and is saved back, unchanged. Each output site escapes for its own
+context, once, using the helpers in `src/episode/ui/dom.js`:
+
+| Context | Rule |
+| --- | --- |
+| HTML text and quoted attribute values | `escHtml(value)`. Truncate before escaping, never after. |
+| URL path segment, including ids in API request paths | `encodeURIComponent(id)`. A static test fails when an API path concatenates an id without it. |
+| URL used as `href`/`src` from data | `safeUrl(value)`, which keeps http, https, relative, hash and query targets and returns `#` for `javascript:`, `data:`, `file:`, `blob:` and protocol-relative URLs. |
+| Text set with `textContent` or `value` | The raw value. Do not escape. |
+| Numeric values placed in markup | `Number(value)`. |
+| Value inside a CSS attribute selector (`[data-x="..."]`) | `cssString(value)`. HTML escaping is the wrong tool in a selector. |
+| Data-derived suffix of a class name (`badge-${state}`) | `classToken(value)`, which keeps only `a-z`, `0-9`, `_` and `-`. Escape the visible text separately with `escHtml`. |
+| Event handlers | Never interpolate data into `on*=` attributes. Put data in `data-*` attributes and register the action name with `installDelegates` (`data-action` and `data-id`; rows use `data-href`; images use `data-fallback-src` or `data-fallback-hide`). |
+
+Identifiers are untrusted. Device and Area ids can be supplied by clients, so
+treat them like any other string. Do not decode entities to compensate for
+earlier escaping. `tests/ui/escaping-boundaries.test.mjs` holds the adversarial
+fixtures and a guard that fails when an inline handler interpolates non-numeric
+data. Add a poisoned-fixture test when you add a view that renders API data.
+
 ## Known constraints
 
 - Correlation is restricted to time-proximate Events within the same Area.
