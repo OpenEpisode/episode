@@ -46,6 +46,19 @@ export function formatTime(seconds) {
 }
 
 /**
+ * Replace the control bar markup without dropping keyboard focus. Re-rendering
+ * destroys the focused button or select, so remember which control (by its
+ * data-ctl) had focus and focus its replacement. Focus that was elsewhere on the
+ * page is left alone.
+ */
+export function replaceKeepingFocus(wrap, html) {
+  const active = globalThis.document?.activeElement;
+  const control = active && wrap.contains?.(active) ? active.dataset?.ctl : null;
+  wrap.innerHTML = html;
+  if (control) wrap.querySelector(`[data-ctl="${control}"]`)?.focus();
+}
+
+/**
  * Render the 48 px control bar HTML.
  * @param {{isPlaying?:boolean, isMuted?:boolean, speed?:number, isFullscreen?:boolean, timeLabel?:string}} state
  */
@@ -68,7 +81,7 @@ export function renderControls({ isPlaying = false, isMuted = false, speed = 1, 
       <button type="button" class="tl-ctl-btn${isMuted ? " active" : ""}" data-ctl="mute" aria-label="${isMuted ? "Unmute" : "Mute"}" title="${isMuted ? "Unmute" : "Mute"}">
         <svg><use href="icons.svg#${isMuted ? "unmute" : "mute"}"></use></svg>
       </button>
-      <button type="button" class="tl-ctl-btn${isFullscreen ? " active" : ""}" data-ctl="fullscreen" aria-label="Fullscreen" title="Fullscreen">
+      <button type="button" class="tl-ctl-btn${isFullscreen ? " active" : ""}" data-ctl="fullscreen" aria-label="Fullscreen" aria-pressed="${isFullscreen}" title="Fullscreen">
         <svg><use href="icons.svg#fullscreen"></use></svg>
       </button>
       <button type="button" class="tl-ctl-btn" data-ctl="export" aria-label="Export clip" title="Export clip">
@@ -125,10 +138,10 @@ export function mountPlayer(container, { onStateChange = () => {}, onExport = ()
   let metadataCleanup = null;
 
   function renderBar() {
-    controlsWrap.innerHTML = renderControls({
+    replaceKeepingFocus(controlsWrap, renderControls({
       isPlaying, isMuted, speed, isFullscreen,
       timeLabel: formatTime(video.currentTime ?? 0),
-    });
+    }));
   }
 
   function emitState() {

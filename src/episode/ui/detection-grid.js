@@ -389,6 +389,8 @@ export function mountDetectionGrid(container, options = {}) {
     else if (event.key === "ArrowDown") next = tiles[idx + 1];
     else if (event.key === "ArrowUp") next = tiles[idx - 1];
     else if (event.key === "Enter") {
+      // The tile is a <button>, so the browser would click it again on Enter.
+      event.preventDefault();
       tile.click();
       return;
     } else return;

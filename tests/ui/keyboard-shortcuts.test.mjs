@@ -168,3 +168,42 @@ test("date selector uses DD/MM/YYYY representation", async () => {
   assert.equal(parseDateDMY("abc"), null);
   assert.equal(parseDateDMY(""), null);
 });
+
+// EPI-18: timeline shortcuts never steal browser shortcuts, typing or a modal.
+const MAPPED_KEYS = [" ", "ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "f", "F", "m", "M", "+", "=", "-", "_", "[", "]"];
+
+test("modified keys are left to the browser", () => {
+  for (const mapped of MAPPED_KEYS) {
+    for (const modifier of ["ctrlKey", "metaKey", "altKey"]) {
+      assert.equal(
+        keyToAction({ ...key(mapped), [modifier]: true }),
+        null,
+        `${modifier}+${JSON.stringify(mapped)} must not be intercepted`,
+      );
+    }
+  }
+  assert.equal(keyToAction({ ...key("ArrowLeft", { shiftKey: true }) }), "frame-back", "Shift alone still works");
+  assert.equal(keyToAction({ ...key("+", { shiftKey: true }) }), "zoom-in", "Shift+= typed as + still works");
+});
+
+test("keys during IME composition are not shortcuts", () => {
+  assert.equal(keyToAction({ ...key("f"), isComposing: true }), null);
+  assert.equal(keyToAction({ ...key("f"), keyCode: 229 }), null);
+});
+
+test("keys pressed inside a dialog are not shortcuts", () => {
+  const inDialog = { closest: selector => (selector.includes("[role=\"dialog\"]") ? {} : null) };
+  assert.equal(keyToAction(key(" ", { target: inDialog })), null);
+  assert.equal(keyToAction(key("ArrowLeft", { target: inDialog })), null);
+});
+
+test("no shortcut fires while a modal is open", () => {
+  const previous = globalThis.document;
+  globalThis.document = { body: { classList: { contains: name => name === "dialog-open" } } };
+  try {
+    for (const mapped of MAPPED_KEYS) assert.equal(keyToAction(key(mapped)), null, JSON.stringify(mapped));
+  } finally {
+    globalThis.document = previous;
+  }
+  assert.equal(keyToAction(key("f")), "fullscreen", "shortcuts work again once the modal is closed");
+});

@@ -11,11 +11,13 @@ const uiFile = name => readFile(
 
 const apiUrl = moduleUrl('export const API = "/api/v1";');
 const domUrl = moduleUrl(await uiFile("dom.js"));
+const modalUrl = moduleUrl(await uiFile("modal.js"));
 const formatUrl = moduleUrl(await uiFile("format.js"));
 const viewerUrl = moduleUrl(
   (await uiFile("delivery-viewer.js"))
     .replace('"./api.js"', JSON.stringify(apiUrl))
     .replace('"./dom.js"', JSON.stringify(domUrl))
+    .replace('"./modal.js"', JSON.stringify(modalUrl))
     .replace('"./format.js"', JSON.stringify(formatUrl)),
 );
 const { formatTextPayload, prettyXml } = await import(viewerUrl);

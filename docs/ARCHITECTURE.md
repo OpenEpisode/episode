@@ -665,6 +665,44 @@ The current public product has no processor or annotation API. Any future
 derived processing must preserve source evidence and provenance; it must not
 replace prior results or modify source evidence.
 
+## Dialog and keyboard contract
+
+Every modal surface (dialogs from `dialogs.js`, the evidence carousel, the
+delivery viewer and the mobile navigation sheet) activates through
+`activateModal` in `src/episode/ui/modal.js`, so keyboard behaviour is the same
+everywhere:
+
+| Behaviour | Rule |
+| --- | --- |
+| Opening | Focus moves into the modal: the first field, or for a dialog without fields the safe action (Cancel when the action is destructive, otherwise the primary button). A modal with nothing focusable focuses itself. |
+| Tab and Shift+Tab | Cycle inside the modal. Focus that has escaped is pulled back in. |
+| Escape | Closes the top-most modal. It is ignored while a dialog's request is in flight (the form is `aria-busy`), so a slow save is never abandoned half-way. |
+| Background | The rest of the page is `inert` and `aria-hidden` while a modal is open. An element opts out with `data-modal-exempt` (the toast area, so status messages are still announced). |
+| Closing | Focus returns to the element that opened the modal, or to the page content if that element is gone. Opening a dialog from inside another replaces it and keeps the original invoker. |
+| State | `body.dialog-open` is set while any modal is open. The timeline shortcuts and the stylesheet read it. |
+
+A key handler that opens a modal and moves focus must call `preventDefault()`
+first; otherwise the browser delivers the same Enter to the newly focused button
+and the modal closes at once. A handler that clicks a `<button>` itself must
+cancel the native activation for the same reason (it would fire twice).
+
+Timeline shortcuts respond only while focus is inside the timeline view (the
+player stage is the element made to hold it). They ignore Ctrl, Meta and Alt
+combinations, IME composition, form fields, buttons, the axis, anything inside a
+dialog, and any open modal. Camera keys: ArrowUp and ArrowDown move one step and
+stop at the ends (no wrap), Home and End jump to the first and last camera.
+
+The control bar keeps keyboard focus when it re-renders, and its toggles expose
+state (the play and mute buttons change their accessible name, fullscreen uses
+`aria-pressed`). The mobile navigation toggle reports `aria-expanded`; the closed
+sheet is `inert` so its off-screen links are not in the Tab order. Animations and
+transitions are reduced under `prefers-reduced-motion`.
+
+`tests/ui/modal.test.mjs` and `tests/ui/mobile-nav.test.mjs` cover the logic;
+`tests/e2e/keyboard.e2e.mjs` drives the same behaviour in a real browser (optional,
+see `tests/e2e/README.md`, which also lists what still needs a manual
+screen-reader review).
+
 ## Operational API projection
 
 The API owns the stable operational representation consumed by the UI. It

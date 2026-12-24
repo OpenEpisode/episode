@@ -80,6 +80,23 @@ async function loadThumbnail(img, deviceId) {
 
 // Mounts the camera list into `container`. Returns a cleanup function that
 // detaches listeners; thumbnail responses only retain a detached image node.
+/**
+ * Which camera toggle receives focus for a navigation key, or null when the key
+ * is not a navigation key. `index` is the currently focused toggle, or -1 when
+ * focus is elsewhere. ArrowUp/ArrowDown move one step and clamp at the ends
+ * (no wrap); Home/End jump; with nothing focused ArrowDown selects the first
+ * camera and ArrowUp the last.
+ */
+export function nextCameraFocus(key, index, count) {
+  if (!count) return null;
+  const last = count - 1;
+  if (key === "Home") return 0;
+  if (key === "End") return last;
+  if (key !== "ArrowDown" && key !== "ArrowUp") return null;
+  if (index < 0) return key === "ArrowDown" ? 0 : last;
+  return key === "ArrowDown" ? Math.min(last, index + 1) : Math.max(0, index - 1);
+}
+
 export function mountCameraList(container, { cameras, selectedId, selectedIds, onSelect, onSelectionChange }) {
   let selected = selectedSet(selectedIds ?? selectedId, cameras);
   container.innerHTML = renderCameraList(cameras, selected);
@@ -127,20 +144,10 @@ export function mountCameraList(container, { cameras, selectedId, selectedIds, o
 
   function onKey(event) {
     const toggles = [...listbox.querySelectorAll("[data-cam-toggle]")];
-    const index = toggles.indexOf(document.activeElement);
-    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
-      event.preventDefault();
-      const next = event.key === "ArrowDown"
-        ? Math.min(toggles.length - 1, index + 1)
-        : Math.max(0, index - 1 || toggles.length - 1);
-      toggles[next]?.focus();
-    } else if (event.key === "Home") {
-      event.preventDefault();
-      toggles[0]?.focus();
-    } else if (event.key === "End") {
-      event.preventDefault();
-      toggles.at(-1)?.focus();
-    }
+    const target = nextCameraFocus(event.key, toggles.indexOf(document.activeElement), toggles.length);
+    if (target === null) return;
+    event.preventDefault();
+    toggles[target]?.focus();
   }
 
   const onChange = event => {

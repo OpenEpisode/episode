@@ -20,6 +20,19 @@
   color: var(--text-muted);
   margin-right: 1.8rem;
 }
+/* The close button only exists for the off-canvas sheet. */
+.sidebar-close {
+  display: none;
+  margin-left: auto;
+  background: none;
+  border: 0;
+  color: var(--text-muted);
+  font-size: 1.6rem;
+  line-height: 1;
+  padding: .25rem .5rem;
+  cursor: pointer;
+}
+.sidebar-close:hover { color: var(--text-primary); }
 #sidebar-overlay {
   display: none;
   position: fixed;
@@ -220,6 +233,7 @@
     box-shadow: var(--shadow);
   }
   aside.open { transform: translateX(0); }
+  .sidebar-close { display: inline-flex; }
   #sidebar-overlay { display: block; }
   #sidebar-overlay.hidden { display: none; }
   .card-grid { grid-template-columns: 1fr; }
@@ -234,4 +248,15 @@
   .carousel-info { align-items: flex-start; flex-direction: column; gap: .5rem; }
   .carousel-links { justify-content: flex-start; }
   [style*="grid-template-columns: 1fr 1fr"] { grid-template-columns: 1fr !important; }
+}
+
+/* Honour the operating-system request for less motion: no sliding sheets, fades
+   or spinners; state changes still happen, they just do not animate. */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

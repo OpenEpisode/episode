@@ -1,6 +1,8 @@
 import { escHtml } from "./dom.js";
+import { activateModal } from "./modal.js";
 
 let activeDialog = null;
+let deactivateDialog = null;
 
 function ensureHost() {
   let host = document.getElementById("dialog-host");
@@ -14,9 +16,11 @@ function ensureHost() {
 
 export function closeDialog() {
   if (!activeDialog) return;
+  // Restore focus and the page before the overlay disappears.
+  deactivateDialog?.();
+  deactivateDialog = null;
   activeDialog.remove();
   activeDialog = null;
-  document.body.classList.remove("dialog-open");
 }
 
 export function openDialog({
@@ -34,9 +38,9 @@ export function openDialog({
   overlay.className = "dialog-overlay";
   overlay.innerHTML = `
     <div class="dialog-backdrop" data-dialog-close></div>
-    <section class="dialog ${wide ? "dialog-wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+    <section class="dialog ${wide ? "dialog-wide" : ""}" role="dialog" aria-modal="true" aria-labelledby="dialog-title"${subtitle ? ' aria-describedby="dialog-subtitle"' : ""}>
       <header class="dialog-header">
-        <div><h2 id="dialog-title">${escHtml(title)}</h2>${subtitle ? `<p>${escHtml(subtitle)}</p>` : ""}</div>
+        <div><h2 id="dialog-title">${escHtml(title)}</h2>${subtitle ? `<p id="dialog-subtitle">${escHtml(subtitle)}</p>` : ""}</div>
         <button type="button" class="icon-button" data-dialog-close aria-label="Close">×</button>
       </header>
       <form class="dialog-form">
@@ -50,15 +54,19 @@ export function openDialog({
     </section>`;
   host.appendChild(overlay);
   activeDialog = overlay;
-  document.body.classList.add("dialog-open");
   overlay.querySelectorAll("[data-dialog-close]").forEach(button => {
     button.addEventListener("click", closeDialog);
   });
   const form = overlay.querySelector("form");
+  // While a request is in flight Escape does nothing, so a slow save is never
+  // abandoned half-way and the operator never loses track of its outcome.
+  let submitting = false;
   form.addEventListener("submit", async event => {
     event.preventDefault();
     const submit = form.querySelector('[type="submit"]');
     const error = form.querySelector(".form-error");
+    submitting = true;
+    form.setAttribute("aria-busy", "true");
     submit.disabled = true;
     error.classList.add("hidden");
     try {
@@ -67,9 +75,22 @@ export function openDialog({
       error.textContent = exception.message;
       error.classList.remove("hidden");
       submit.disabled = false;
+    } finally {
+      submitting = false;
+      form.removeAttribute("aria-busy");
     }
   });
-  queueMicrotask(() => form.querySelector("input:not([type=hidden]), select")?.focus());
+  // First field when there is one. A confirmation-only dialog has no field, so
+  // focus goes to the safe action: Cancel when the action is destructive, the
+  // primary button otherwise.
+  const field = form.querySelector("input:not([type=hidden]), select, textarea");
+  const primary = form.querySelector('[type="submit"]');
+  const cancel = form.querySelector(".dialog-footer [data-dialog-close]");
+  deactivateDialog = activateModal(overlay.querySelector(".dialog"), {
+    initialFocus: field || (danger ? cancel : primary) || primary,
+    onEscape: closeDialog,
+    canClose: () => !submitting,
+  });
   return overlay;
 }
 
@@ -89,10 +110,17 @@ export function notify(message, tone = "success") {
     host = document.createElement("div");
     host.id = "toast-host";
     host.className = "toast-host";
+    // index.html ships this region so the first message is announced; this is the fallback.
+    host.setAttribute("role", "status");
+    host.setAttribute("aria-live", "polite");
+    // Status messages must stay announced while a modal is open.
+    host.dataset.modalExempt = "";
     document.body.appendChild(host);
   }
   const toast = document.createElement("div");
   toast.className = `toast toast-${tone}`;
+  // A failure interrupts; a success waits its turn.
+  if (tone === "warning" || tone === "error") toast.setAttribute("role", "alert");
   toast.textContent = message;
   host.appendChild(toast);
   setTimeout(() => toast.classList.add("toast-visible"), 10);

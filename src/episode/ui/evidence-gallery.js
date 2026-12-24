@@ -1,5 +1,6 @@
 import { API, api } from "./api.js";
 import { $, escHtml } from "./dom.js";
+import { activateModal } from "./modal.js";
 import { fmtBytes, fmtShort, fmtTime, plural, titleCase, trunc } from "./format.js";
 import {
   attachMediaSource,
@@ -53,7 +54,7 @@ function renderEvidenceItem(evidence, index) {
   const isExpired = evidence.availability === "expired";
   const duration = evidence.metadata?.duration_seconds;
   const label = evidence.evidence_type;
-  return `<article class="evidence-item" tabindex="0" role="button" onclick="showCarousel(null, ${index})" onkeydown="if(event.key==='Enter'||event.key===' ')showCarousel(null, ${index})">
+  return `<article class="evidence-item" tabindex="0" role="button" onclick="showCarousel(null, ${index})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();showCarousel(null, ${index})}">
     <div class="evidence-item-preview">
       ${isExpired ? renderExpiredEvidence(evidence) : isVideo || isImage ? renderEvidenceThumbnail(evidence, isImage) : ""}
       ${!isExpired && !isVideo && !isImage ? `<div class="evidence-item-file"><svg><use href="icons.svg#file"></use></svg><strong>${escHtml(titleCase(evidence.evidence_type))}</strong><span>${escHtml(evidence.mime_type || "Unknown format")}</span></div>` : ""}
@@ -120,7 +121,7 @@ function renderEvidenceBundle(group, items, deviceNames, areaNames) {
         const isImage = evidence.mime_type?.startsWith("image/");
         const isExpired = evidence.availability === "expired";
         const deviceName = deviceNames.get(evidence.device_id) || evidence.device_id;
-        return `<article class="evidence-archive-item" tabindex="0" role="button" onclick="showCarousel(null, ${index})" onkeydown="if(event.key==='Enter')showCarousel(null, ${index})">
+        return `<article class="evidence-archive-item" tabindex="0" role="button" onclick="showCarousel(null, ${index})" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();showCarousel(null, ${index})}">
           <div class="evidence-archive-preview">
             ${isExpired ? renderExpiredEvidence(evidence) : isVideo || isImage ? renderEvidenceThumbnail(evidence, isImage) : ""}
             ${!isExpired && !isVideo && !isImage ? `<div class="evidence-file-preview"><strong>${escHtml(titleCase(evidence.evidence_type))}</strong><span>${escHtml(evidence.mime_type || "Unknown format")}</span></div>` : ""}
@@ -273,6 +274,8 @@ function renderCarousel() {
   }
 }
 
+let deactivateCarousel = null;
+
 export function showCarousel(items, index) {
   if (Array.isArray(items)) {
     carouselItems = items.filter(evidence => evidence.evidence_type !== "payload");
@@ -281,9 +284,18 @@ export function showCarousel(items, index) {
   renderCarousel();
   $("#evidence-carousel").classList.remove("hidden");
   document.body.style.overflow = "hidden";
+  // Same modal contract as dialogs: focus in, Tab contained, Escape closes, page
+  // inert, focus back on the thumbnail that opened it.
+  deactivateCarousel?.();
+  deactivateCarousel = activateModal($("#evidence-carousel .carousel-dialog"), {
+    initialFocus: $("#evidence-carousel .carousel-close"),
+    onEscape: closeCarousel,
+  });
 }
 
 export function closeCarousel() {
+  deactivateCarousel?.();
+  deactivateCarousel = null;
   $("#evidence-carousel").classList.add("hidden");
   document.body.style.overflow = "";
   boundingBoxRequest += 1;
@@ -302,7 +314,7 @@ window.carouselNav = carouselNav;
 
 document.addEventListener("keydown", event => {
   if ($("#evidence-carousel")?.classList.contains("hidden")) return;
-  if (event.key === "Escape") closeCarousel();
+  // Escape and Tab belong to the modal contract (modal.js).
   if (event.key === "ArrowLeft") carouselNav(-1);
   if (event.key === "ArrowRight") carouselNav(1);
 });

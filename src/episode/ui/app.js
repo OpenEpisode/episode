@@ -1,5 +1,6 @@
 import { $, $$ } from "./dom.js";
 import { alerts, cancelAlertsRequest } from "./alerts.js";
+import { closeDialog } from "./dialogs.js";
 import { closeCarousel } from "./evidence-gallery.js";
 import { captureProfiles, refreshCaptureProfileNotice } from "./capture-profiles.js";
 import { areas, devices, deviceView, systemStatus } from "./inventory-pages.js";
@@ -14,6 +15,7 @@ import {
   evidenceDetail,
   event,
 } from "./review-pages.js";
+import { createMobileNav } from "./mobile-nav.js";
 import { startSidebar } from "./sidebar.js";
 import { cleanupTimeline, renderTimeline } from "./timeline-view.js";
 import { startRetentionPolicy } from "./retention-policy.js";
@@ -35,12 +37,10 @@ function toggleTheme() {
   applyTheme(current === "light" ? "dark" : "light");
 }
 
+// Closes the navigation sheet through its module, so aria-expanded, the inert page
+// and focus stay consistent (navigate() runs after mobileNav is created below).
 function closeMobileSidebar() {
-  const sidebar = document.querySelector("aside");
-  if (!sidebar.classList.contains("open")) return;
-  sidebar.classList.remove("open");
-  document.getElementById("sidebar-overlay").classList.add("hidden");
-  document.body.style.overflow = "";
+  mobileNav.close();
 }
 
 function pageNumber(parameters) {
@@ -49,6 +49,9 @@ function pageNumber(parameters) {
 }
 
 function navigate() {
+  // A dialog belongs to the page it was opened on. Leaving that page (a link, or
+  // the browser's Back button) must not leave a modal and an inert page behind.
+  closeDialog();
   closeReviewOverlays();
   cleanupTimeline();
   if (!$("#evidence-carousel")?.classList.contains("hidden")) closeCarousel();
@@ -101,13 +104,13 @@ function navigate() {
 
 window.toggleTheme = toggleTheme;
 window.toggleCollapse = toggleCollapse;
-window.toggleSidebar = () => {
-  const sidebar = document.querySelector("aside");
-  const overlay = document.getElementById("sidebar-overlay");
-  const isOpen = sidebar.classList.toggle("open");
-  overlay.classList.toggle("hidden", !isOpen);
-  document.body.style.overflow = isOpen ? "hidden" : "";
-};
+const mobileNav = createMobileNav({
+  sidebar: document.getElementById("sidebar"),
+  overlay: document.getElementById("sidebar-overlay"),
+  toggle: document.getElementById("sidebar-toggle"),
+  mediaQuery: window.matchMedia("(max-width: 1024px)"),
+});
+window.toggleSidebar = () => mobileNav.toggle();
 
 applyTheme(localStorage.getItem(THEME_STORAGE_KEY) || "dark");
 window.addEventListener("hashchange", navigate);
