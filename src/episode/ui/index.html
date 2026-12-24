@@ -20,6 +20,7 @@
       <h1>Episode</h1>
       <small>Evidence workspace <span id="app-version" class="app-version" aria-label="Episode version"></span></small>
     </div>
+    <button type="button" class="sidebar-close" onclick="toggleSidebar()" aria-label="Close navigation">&times;</button>
   </div>
   <div class="sidebar-body">
     <nav aria-label="Primary navigation">
@@ -49,10 +50,10 @@
     <button id="theme-toggle" onclick="toggleTheme()"></button>
   </div>
 </aside>
-<div id="sidebar-overlay" onclick="toggleSidebar()" class="hidden"></div>
+<div id="sidebar-overlay" onclick="toggleSidebar()" class="hidden" data-modal-exempt></div>
 <main id="content">
   <div id="mobile-header">
-    <button id="sidebar-toggle" onclick="toggleSidebar()" aria-label="Open navigation"><svg class="button-icon"><use href="icons.svg#menu"></use></svg></button>
+    <button id="sidebar-toggle" onclick="toggleSidebar()" aria-label="Open navigation" aria-expanded="false" aria-controls="sidebar"><svg class="button-icon"><use href="icons.svg#menu"></use></svg></button>
     <span id="mobile-title">Episode</span>
     <a id="mobile-alert-status" class="sidebar-status sidebar-alert-status mobile-alert-status hidden" href="#system/alerts" aria-label="Review recording alerts"></a>
     <a id="mobile-capture-profile-status" class="capture-profile-status capture-profile-status-mobile hidden" href="#system/capture-profiles"></a>
@@ -84,5 +85,6 @@
   integrity="sha384-eTdmv4QJf8gkgxs06jtSPpE/gs5wyft+RJtCaUZczngODsnyr6r6QZM41hXhryo9"
   crossorigin="anonymous"></script>
 <script type="module" src="app.js"></script>
+<div id="toast-host" class="toast-host" role="status" aria-live="polite" data-modal-exempt></div>
 </body>
 </html>

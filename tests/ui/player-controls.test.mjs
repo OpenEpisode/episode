@@ -45,6 +45,7 @@ const {
   renderControls,
   mountPlayer,
   SPEEDS,
+  replaceKeepingFocus,
 } = await import(playerUrl);
 
 const SEG_A = { start: 1000, end: 5000, id: "seg-a", metadata: { format: "hls-fmp4" } };
@@ -256,6 +257,118 @@ test("clearing the selected recording hides stale loading status", () => {
     player.cleanup();
   } finally {
     for (const [key, value] of Object.entries(oldGlobals)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});
+
+// EPI-18: the control bar exposes toggle state and keeps keyboard focus across re-renders.
+test("fullscreen is a toggle button that exposes its pressed state", () => {
+  assert.match(renderControls({ isFullscreen: false }), /data-ctl="fullscreen"[^>]*aria-pressed="false"/);
+  assert.match(renderControls({ isFullscreen: true }), /data-ctl="fullscreen"[^>]*aria-pressed="true"/);
+});
+
+test("play and mute expose their state through their accessible name", () => {
+  assert.match(renderControls({ isPlaying: false }), /data-ctl="playpause" aria-label="Play"/);
+  assert.match(renderControls({ isPlaying: true }), /data-ctl="playpause" aria-label="Pause"/);
+  assert.match(renderControls({ isMuted: false }), /data-ctl="mute"[^>]*aria-label="Mute"/);
+  assert.match(renderControls({ isMuted: true }), /data-ctl="mute"[^>]*aria-label="Unmute"/);
+});
+
+test("re-rendering the bar returns focus to the same control", () => {
+  const made = new Map();
+  const control = name => {
+    const element = { dataset: { ctl: name }, focused: false, focus() { this.focused = true; globalThis.document.activeElement = this; } };
+    made.set(name, element);
+    return element;
+  };
+  let focusedOld = control("speed");
+  const wrap = {
+    _html: "",
+    contains: node => node === focusedOld,
+    querySelector: selector => made.get(selector.match(/data-ctl="([^"]+)"/)?.[1]) ?? null,
+    set innerHTML(value) { this._html = value; made.clear(); control("playpause"); control("speed"); control("mute"); },
+    get innerHTML() { return this._html; },
+  };
+  const previous = globalThis.document;
+  globalThis.document = { activeElement: focusedOld };
+  try {
+    replaceKeepingFocus(wrap, "<new/>");
+    assert.equal(globalThis.document.activeElement, made.get("speed"), "the speed select is focused again");
+    assert.equal(made.get("speed").focused, true);
+    assert.equal(made.get("playpause").focused, false, "other controls are untouched");
+
+    // Focus elsewhere on the page must not be pulled into the bar.
+    const outside = { dataset: {} };
+    globalThis.document.activeElement = outside;
+    replaceKeepingFocus(wrap, "<again/>");
+    assert.equal(globalThis.document.activeElement, outside);
+  } finally {
+    globalThis.document = previous;
+  }
+});
+
+// EPI-18: the real control bar keeps focus when a click or a change re-renders it.
+test("mute click and speed change leave keyboard focus on the same control", () => {
+  const handlers = {};
+  const buttons = new Map();
+  const video = {
+    paused: true, currentTime: 0, playbackRate: 1, muted: false,
+    addEventListener() {}, removeEventListener() {}, focus() {}, removeAttribute() {}, load() {}, pause() {}, play: () => Promise.resolve(),
+  };
+  const classList = { add() {}, remove() {} };
+  const makeButton = name => {
+    const button = { dataset: { ctl: name }, focusCount: 0, value: "1" };
+    button.focus = () => { button.focusCount += 1; globalThis.document.activeElement = button; };
+    button.closest = selector => (selector.includes(name) || selector === "[data-ctl]" ? button : null);
+    buttons.set(name, button);
+    return button;
+  };
+  let active = makeButton("mute");
+  const controls = {
+    set innerHTML(html) { this._html = html; for (const name of ["playpause", "mute", "speed", "fullscreen"]) makeButton(name); },
+    get innerHTML() { return this._html; },
+    addEventListener(type, fn) { handlers[type] = fn; },
+    contains: node => [...buttons.values()].includes(node) && node === active,
+    querySelector: selector => buttons.get(selector.match(/data-ctl="([^"]+)"/)?.[1]) ?? null,
+  };
+  const container = {
+    innerHTML: "",
+    querySelector: selector => ({
+      ".tl-player-video": video,
+      ".tl-media-status": {},
+      ".tl-controls-wrap": controls,
+      ".tl-player-empty": { classList, querySelector: () => ({ textContent: "" }) },
+      ".tl-episode-link": { classList },
+      ".tl-player-stage": { offsetHeight: 0, style: { removeProperty() {} } },
+    })[selector] || null,
+  };
+  const previous = { document: globalThis.document, setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval };
+  globalThis.document = { fullscreenElement: null, activeElement: null, addEventListener() {}, removeEventListener() {} };
+  globalThis.setInterval = () => 1;
+  globalThis.clearInterval = () => {};
+  try {
+    const player = mountPlayer(container);
+    // The operator is on the mute button and activates it.
+    active = buttons.get("mute");
+    globalThis.document.activeElement = active;
+    const oldMute = active;
+    handlers.click({ target: oldMute });
+    assert.notEqual(buttons.get("mute"), oldMute, "the bar really was re-rendered");
+    assert.equal(globalThis.document.activeElement, buttons.get("mute"), "focus is on the new mute button");
+
+    // And again on the speed select, changed by keyboard.
+    active = buttons.get("speed");
+    globalThis.document.activeElement = active;
+    const oldSpeed = active;
+    oldSpeed.value = "2";
+    handlers.change({ target: oldSpeed });
+    assert.notEqual(buttons.get("speed"), oldSpeed, "the bar was re-rendered again");
+    assert.equal(globalThis.document.activeElement, buttons.get("speed"), "focus is on the new speed select");
+    player.cleanup();
+  } finally {
+    for (const [key, value] of Object.entries(previous)) {
       if (value === undefined) delete globalThis[key];
       else globalThis[key] = value;
     }

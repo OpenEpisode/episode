@@ -282,3 +282,36 @@ test("mountDetectionGrid enables a newly seen event type and keeps the operator'
     }
   }
 });
+
+// EPI-18: Enter on a detection tile (a <button>) must activate it exactly once. The
+// handler clicks the tile itself, so it has to cancel the browser's own Enter
+// activation, otherwise the action fires twice.
+test("Enter on a detection tile activates it once and cancels the native activation", () => {
+  const originals = { IntersectionObserver: globalThis.IntersectionObserver, setInterval: globalThis.setInterval, clearInterval: globalThis.clearInterval };
+  globalThis.IntersectionObserver = class { observe() {} disconnect() {} };
+  globalThis.setInterval = () => 1;
+  globalThis.clearInterval = () => {};
+  const handlers = {};
+  const tile = { clicks: 0, click() { this.clicks += 1; }, focus() {} };
+  tile.closest = selector => (selector === "[data-det-id]" ? tile : null);
+  const container = {
+    innerHTML: "",
+    addEventListener(type, fn) { handlers[type] = fn; },
+    removeEventListener() {},
+    querySelector: () => null,
+    querySelectorAll: selector => (selector === "[data-det-id]" ? [tile] : []),
+  };
+  try {
+    const grid = mountDetectionGrid(container, { detections: [DET_A], activeFilters: new Set(Object.keys(DETECTION_TYPE_LABELS)), nowMs: NOW });
+    let prevented = false;
+    handlers.keydown({ key: "Enter", target: tile, preventDefault() { prevented = true; } });
+    assert.equal(tile.clicks, 1, "the tile is activated");
+    assert.equal(prevented, true, "the browser's own Enter activation is cancelled");
+    grid.cleanup();
+  } finally {
+    for (const [key, value] of Object.entries(originals)) {
+      if (value === undefined) delete globalThis[key];
+      else globalThis[key] = value;
+    }
+  }
+});

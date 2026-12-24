@@ -1,5 +1,6 @@
 import { API } from "./api.js";
 import { escHtml } from "./dom.js";
+import { activateModal } from "./modal.js";
 import { fmt, titleCase } from "./format.js";
 
 const PREVIEW_LIMIT = 1024 * 1024;
@@ -195,13 +196,19 @@ async function renderDelivery() {
   }
 }
 
+let deactivateViewer = null;
+
 export function openDeliveryViewer(items, index = 0) {
   deliveries = (items || []).filter(delivery => delivery.has_artifact);
   if (!deliveries.length) return;
   activeIndex = Math.min(Math.max(index, 0), deliveries.length - 1);
   const viewer = ensureViewer();
   viewer.classList.remove("hidden");
-  document.body.classList.add("dialog-open");
+  deactivateViewer?.();
+  deactivateViewer = activateModal(viewer.querySelector(".delivery-viewer-dialog"), {
+    initialFocus: viewer.querySelector(".delivery-viewer-header [data-delivery-close]"),
+    onEscape: closeDeliveryViewer,
+  });
   renderDelivery();
 }
 
@@ -210,9 +217,10 @@ export function closeDeliveryViewer() {
   if (!viewer || viewer.classList.contains("hidden")) return;
   requestVersion += 1;
   clearObjectUrl();
+  deactivateViewer?.();
+  deactivateViewer = null;
   viewer.classList.add("hidden");
   viewer.querySelectorAll("video, audio").forEach(media => media.pause());
-  document.body.classList.remove("dialog-open");
 }
 
 export function deliveryViewerNav(delta) {
@@ -225,7 +233,6 @@ if (typeof document !== "undefined") {
   document.addEventListener("keydown", event => {
     const viewer = document.getElementById("delivery-viewer");
     if (!viewer || viewer.classList.contains("hidden")) return;
-    if (event.key === "Escape") closeDeliveryViewer();
     if (event.key === "ArrowLeft") deliveryViewerNav(-1);
     if (event.key === "ArrowRight") deliveryViewerNav(1);
   });

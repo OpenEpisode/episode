@@ -102,7 +102,14 @@ function defaultState() {
  * @returns {string|null}
  */
 export function keyToAction(event) {
+  // Browser and assistive-technology shortcuts (Ctrl+F, Ctrl+-, Alt+Left, Cmd+M
+  // ...) are never ours, nor are keys that belong to an IME composition.
+  if (event.ctrlKey || event.metaKey || event.altKey) return null;
+  if (event.isComposing || event.keyCode === 229) return null;
+  // An open modal owns the keyboard, whatever currently has focus.
+  if (globalThis.document?.body?.classList?.contains?.("dialog-open")) return null;
   const target = event.target;
+  if (target?.closest?.("[role=\"dialog\"]")) return null;
   if (target?.closest?.("input, select, textarea, [contenteditable]")) return null;
   if (target?.closest?.("button")) return null;
   // The video stage responds to the timeline keyboard shortcuts too: arrows
