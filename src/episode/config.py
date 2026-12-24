@@ -21,6 +21,9 @@ class ExternalPluginConfig:
     enabled: bool = True
     device_ids: list[str] = field(default_factory=list)
     settings: dict = field(default_factory=dict)
+    # Core-owned bound on how long in-flight ingress dispatches of this
+    # plugin may drain during stop/reload before the remainder is cancelled.
+    drain_timeout: float = 5.0
 
     def __post_init__(self):
         if not isinstance(self.id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,127}", self.id):
@@ -33,6 +36,13 @@ class ExternalPluginConfig:
             raise ValueError(f"plugin {self.id!r} contains duplicate device_ids")
         if not isinstance(self.settings, dict):
             raise ValueError(f"plugin {self.id!r} settings must be an object")
+        if isinstance(self.drain_timeout, bool) or not isinstance(self.drain_timeout, (int, float)):
+            raise ValueError(f"plugin {self.id!r} drain_timeout must be a number of seconds")
+        if not 0 < self.drain_timeout <= 300:
+            raise ValueError(
+                f"plugin {self.id!r} drain_timeout must be greater than 0 and at most 300 seconds"
+            )
+        self.drain_timeout = float(self.drain_timeout)
 
 
 @dataclass

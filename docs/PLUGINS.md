@@ -193,6 +193,11 @@ other Devices through the public context. An unknown or disabled Device makes
 the plugin fail with a configuration error rather than silently broadening its
 scope.
 
+Each entry also accepts an optional core-owned `drain_timeout` (seconds,
+default 5, at most 300). It bounds how long in-flight ingress dispatches of
+that plugin may drain during stop or reload before the remainder is cancelled;
+see [stop, drain, and reload ordering](#stop-drain-and-reload-ordering).
+
 Restart Episode after changing plugin files or configuration. Plugin state,
 version, errors, handler counters, and assigned Device integration state appear
 under **System** and **Devices**.
@@ -246,6 +251,42 @@ disconnect the others. A plugin that supplies native video must cleanly end an
 active handler on `stop()` so the recorder can mark an interrupted capture
 honestly. Shared built-in ingress handlers declare which inventory fields they
 actually use.
+
+## Stop, drain, and reload ordering
+
+Every runtime start is one *generation* with a unique owner token carried by
+every registration the generation makes (ingress handlers and media sources).
+Stopping or replacing a plugin follows one ordered sequence:
+
+1. The plugin's `stop()` runs; the generation stops accepting new submissions
+   and registrations at that point.
+2. In-flight ingress dispatches of that generation are drained to a bounded
+   deadline, then the remainder is cancelled. The deadline is the per-plugin
+   `drain_timeout` in its `episode.json` entry (seconds, default 5, at most
+   300). Every durably accepted delivery therefore reaches a bounded outcome:
+   completed, drained, or cancelled.
+3. Only then are the generation's registrations, media sources, and imported
+   modules released.
+
+Fencing guarantees:
+
+- A stopped or replaced generation cannot submit deliveries or mutate
+  registrations, media, or diagnostics; those actions fail with a bounded
+  `StaleGenerationError` (a `RuntimeError` subclass) and no side effects.
+- Removal is owner-scoped: a delayed cleanup from an old generation can never
+  remove a replacement generation's registrations or media, even though the
+  deterministic handler and media identifiers are reused.
+- A handler completion that arrives after its handler was unregistered is
+  recorded as a stale outcome and its result is never applied.
+- Queue, drain, cancel, reject, and stale counters stay explainable through
+  bounded retired handler diagnostics after unregister.
+- The generation's entrypoint module and its helper submodules are removed
+  from `sys.modules` on stop and after manifest, import, factory, or partial
+  startup failures, so a reload always executes fresh code.
+
+These guarantees cover asynchronous lifecycle paths. Episode makes no claim of
+protection against arbitrary synchronous plugin code that never yields to the
+event loop.
 
 ## Preserve before interpreting
 

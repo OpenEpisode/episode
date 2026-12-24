@@ -14,6 +14,7 @@ from episode.connectors.http_ingress import HTTPIngressConnector
 from episode.domain.models import Area, Device, ReceiptStatus
 from episode.engine.bus import EventBus
 from episode.engine.engine import EpisodeEngine
+from episode.fencing import StaleGenerationError
 from episode.ingestion.models import (
     EventObservation,
     EvidenceObservation,
@@ -585,6 +586,254 @@ async def test_router_isolates_malformed_result_and_self_cancellation():
     ]
     assert router.status("malformed")["failures"] == 1
     assert router.status("cancelled")["failures"] == 1
+
+
+def _router_envelope() -> StoredIngressEnvelope:
+    return StoredIngressEnvelope(
+        receipt_id="receipt",
+        artifact_id="artifact",
+        source="test",
+        transport="test",
+        received_at=datetime.now(tz=timezone.utc),
+        payload=b"payload",
+        media_type="application/octet-stream",
+    )
+
+
+async def _wait_for(predicate) -> None:
+    for _ in range(200):
+        if predicate():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition was not reached in time")
+
+
+@pytest.mark.asyncio
+async def test_router_dispatch_survives_handler_unregistering_another():
+    # EPI-7 AC #2: dispatch captures a stable registration/metrics owner, so
+    # a handler that unregisters another handler mid-dispatch cannot raise a
+    # lookup error or affect the other registration's counters.
+    router = IngressRouter()
+
+    async def unregister_victim(_envelope):
+        router.unregister("victim")
+        return IngressHandlerResult(claimed=False)
+
+    async def victim(_envelope):
+        return IngressHandlerResult(claimed=True)
+
+    router.register(IngressHandlerRegistration("aggressive", unregister_victim, lambda _item: True))
+    router.register(IngressHandlerRegistration("victim", victim, lambda _item: True))
+
+    results = await router.dispatch(_router_envelope())
+
+    # The dispatch snapshot keeps both invocations safe; the victim was
+    # retired before it completed, so its late completion is fenced as stale
+    # and never applied, while the aggressive handler is unaffected.
+    assert {result.handler_id: result.state for result in results} == {
+        "aggressive": "observed",
+        "victim": "stale",
+    }
+    assert results[1].result is None
+    retired = router.retired_status("victim")
+    assert retired is not None
+    assert retired["deliveries"] == 1 and retired["stale"] == 1
+    assert router.status("aggressive")["deliveries"] == 1
+
+
+@pytest.mark.asyncio
+async def test_router_dispatch_survives_matcher_unregistering_another():
+    # EPI-7 AC #2: the matching pass iterates a snapshot; a matcher that
+    # unregisters another handler cannot mutate the dict mid-iteration. The
+    # already-retired handler's delivery is bounded as rejected.
+    router = IngressRouter()
+
+    def matcher_a(_envelope):
+        router.unregister("b")
+        return True
+
+    async def handler_a(_envelope):
+        return IngressHandlerResult(claimed=False)
+
+    async def handler_b(_envelope):
+        return IngressHandlerResult(claimed=False)
+
+    router.register(IngressHandlerRegistration("a", handler_a, matcher_a))
+    router.register(IngressHandlerRegistration("b", handler_b, lambda _item: True))
+
+    results = await router.dispatch(_router_envelope())
+
+    assert {result.handler_id: result.state for result in results} == {
+        "a": "observed",
+        "b": "rejected",
+    }
+    assert router.retired_status("b")["rejected"] == 1
+
+
+def test_router_unregister_requires_owning_generation():
+    # EPI-7 AC #1: removal requires the owning generation; a stale generation
+    # gets a bounded explicit error and leaves the active registration intact.
+    router = IngressRouter()
+
+    async def noop(_envelope):
+        return IngressHandlerResult(claimed=False)
+
+    router.register(IngressHandlerRegistration("owned", noop, lambda _item: True, owner="gen-1"))
+
+    with pytest.raises(StaleGenerationError):
+        router.unregister("owned", owner="gen-2")
+    assert router.status("owned") is not None
+
+    router.unregister("owned", owner="gen-1")
+    assert router.status("owned") is None
+
+
+@pytest.mark.asyncio
+async def test_router_drain_waits_for_inflight_dispatch():
+    # EPI-7 AC #3: drain waits for in-flight dispatches within the deadline.
+    router = IngressRouter()
+    release = asyncio.Event()
+
+    async def slow(_envelope):
+        await release.wait()
+        return IngressHandlerResult(claimed=True)
+
+    router.register(IngressHandlerRegistration("slow", slow, lambda _item: True, timeout=5))
+    dispatch_task = asyncio.create_task(router.dispatch(_router_envelope()))
+    await _wait_for(lambda: (router.status("slow") or {}).get("queued") == 1)
+
+    drain_task = asyncio.create_task(router.drain(["slow"], timeout=2))
+    await asyncio.sleep(0.01)
+    release.set()
+    report = await drain_task
+    results = await dispatch_task
+
+    assert report.drained == 1
+    assert report.cancelled == 0
+    assert results[0].state == "claimed"
+    assert router.status("slow")["drained"] == 1
+
+
+@pytest.mark.asyncio
+async def test_router_drain_cancels_at_deadline():
+    # EPI-7 AC #6: every in-flight dispatch reaches a bounded outcome even
+    # when the drain deadline expires.
+    router = IngressRouter()
+    started = asyncio.Event()
+
+    async def stuck(_envelope):
+        started.set()
+        await asyncio.sleep(30)
+        return IngressHandlerResult(claimed=True)
+
+    router.register(IngressHandlerRegistration("stuck", stuck, lambda _item: True, timeout=5))
+    dispatch_task = asyncio.create_task(router.dispatch(_router_envelope()))
+    await started.wait()
+
+    report = await router.drain(["stuck"], timeout=0.05)
+    results = await dispatch_task
+
+    assert report.drained == 0
+    assert report.cancelled == 1
+    assert results[0].state == "cancelled"
+    assert router.status("stuck")["cancelled"] == 1
+
+
+@pytest.mark.asyncio
+async def test_router_late_completion_after_unregister_is_stale():
+    # EPI-7 AC #3: a completion that arrives after its generation stopped is
+    # recorded as stale and its result is never applied.
+    router = IngressRouter()
+    release = asyncio.Event()
+
+    async def slow_claim(_envelope):
+        await release.wait()
+        return IngressHandlerResult(claimed=True)
+
+    router.register(IngressHandlerRegistration("slow", slow_claim, lambda _item: True, timeout=5))
+    dispatch_task = asyncio.create_task(router.dispatch(_router_envelope()))
+    await _wait_for(lambda: (router.status("slow") or {}).get("queued") == 1)
+
+    router.unregister("slow")
+    release.set()
+    results = await dispatch_task
+
+    assert results[0].state == "stale"
+    assert results[0].result is None
+    assert router.status("slow") is None
+    retired = router.retired_status("slow")
+    assert retired is not None and retired["stale"] == 1
+
+
+@pytest.mark.asyncio
+async def test_router_retired_counters_remain_explainable_after_unregister():
+    # EPI-7 AC #6: queued/drained/cancelled/rejected counters stay
+    # explainable after unregister through bounded retired diagnostics.
+    router = IngressRouter()
+
+    async def claim(_envelope):
+        return IngressHandlerResult(claimed=True)
+
+    router.register(IngressHandlerRegistration("h", claim, lambda _item: True, owner="gen-9"))
+    await router.dispatch(_router_envelope())
+    router.unregister("h", owner="gen-9")
+
+    assert router.status("h") is None
+    retired = router.retired_status("h")
+    assert retired is not None
+    assert retired["retired"] is True
+    assert retired["generation"] == "gen-9"
+    assert retired["deliveries"] == 1
+    assert retired["queued"] == 1
+    assert retired["claimed"] == 1
+
+
+@pytest.mark.asyncio
+async def test_router_retired_counters_survive_same_id_replacement():
+    # EPI-7 AC #6 (review follow-up): handler ids are deterministic
+    # (external:<plugin>:<handler>), so a reload re-registers the same id.
+    # The previous generation's cancelled/queued counters must stay
+    # explainable after the replacement instead of being wiped.
+    router = IngressRouter()
+    release = asyncio.Event()
+
+    async def stuck(_envelope):
+        await release.wait()
+        return IngressHandlerResult(claimed=True)
+
+    router.register(
+        IngressHandlerRegistration("external:p:h", stuck, lambda _item: True, owner="gen-1")
+    )
+    dispatch_task = asyncio.create_task(router.dispatch(_router_envelope()))
+    await _wait_for(lambda: (router.status("external:p:h") or {}).get("queued") == 1)
+
+    report = await router.drain(["external:p:h"], timeout=0.01)
+    assert report.cancelled == 1
+    assert (await dispatch_task)[0].state == "cancelled"
+    router.unregister("external:p:h", owner="gen-1")
+
+    retired = router.retired_status("external:p:h")
+    assert retired is not None
+    assert retired["generation"] == "gen-1"
+    assert retired["deliveries"] == 1
+    assert retired["queued"] == 1
+    assert retired["cancelled"] == 1
+
+    # Reload: the new generation re-registers the same deterministic id.
+    router.register(
+        IngressHandlerRegistration("external:p:h", stuck, lambda _item: True, owner="gen-2")
+    )
+    assert router.status("external:p:h") is not None
+    assert router.retired_status("external:p:h") == retired
+
+    # A second retirement reports the newest generation for the id.
+    router.unregister("external:p:h", owner="gen-2")
+    retired_gen2 = router.retired_status("external:p:h")
+    assert retired_gen2 is not None
+    assert retired_gen2["generation"] == "gen-2"
+    assert retired_gen2["cancelled"] == 0
+
+    release.set()
 
 
 @pytest.mark.asyncio
