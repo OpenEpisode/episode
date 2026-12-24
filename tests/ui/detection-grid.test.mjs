@@ -282,3 +282,18 @@ test("mountDetectionGrid enables a newly seen event type and keeps the operator'
     }
   }
 });
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const CONSTANT_HANDLER = /onerror="this\.onerror=null;this\.parentElement\.remove\(\)"/g;
+const assertInert = rendered => {
+  const html = rendered.replace(CONSTANT_HANDLER, "");
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, "nothing is double-escaped");
+};
+
+test("detection tiles and grid escape hostile ids, types and snapshot ids exactly once", () => {
+  const hostile = { id: POISON, type: POISON, time: NOW - 30000, snapshot: { id: POISON } };
+  assertInert(renderDetectionTile({ ...hostile, nowMs: NOW }));
+  assertInert(renderDetectionGrid([hostile, { ...hostile, id: `b${POISON}`, snapshot: null }], new Set([POISON]), 50));
+});

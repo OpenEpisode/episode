@@ -45,8 +45,9 @@ const filtersUrl = moduleUrl(`
   export function filterValues(items, field, defaults, selected = "") {
     return [...new Set([...defaults, ...items.map(item => item[field]).filter(Boolean), ...(selected ? [selected] : [])])].sort();
   }
+  const esc = value => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
   export function option(value, label, selected) {
-    return "<option value=\\"" + value + "\\"" + (value === selected ? " selected" : "") + ">" + label + "</option>";
+    return "<option value=\\"" + esc(value) + "\\"" + (value === selected ? " selected" : "") + ">" + esc(label) + "</option>";
   }
   export function filteredHash(view, filters) {
     const query = new URLSearchParams();
@@ -182,4 +183,33 @@ test("Activity exposes API errors through the shared error view", async () => {
   await module.activity("", 1);
 
   assert.equal(globalThis.activityError, "Events unavailable");
+});
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const assertInert = html => {
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, "nothing is double-escaped");
+};
+
+test("Activity page escapes hostile Device, Area and Event values exactly once", async () => {
+  reset(new Proxy({}, {
+    get: (_target, path) => {
+      if (typeof path !== "string") return undefined;
+      if (path.startsWith("/devices?")) return [{ id: POISON, name: POISON }, { id: "plain", name: null }];
+      if (path.startsWith("/areas?")) return [{ id: POISON, name: POISON }];
+      if (path.startsWith("/events?")) {
+        return [{
+          ...event,
+          id: POISON, device_id: POISON, area_id: POISON, episode_id: POISON,
+          event_type: POISON, event_state: "active", title: POISON,
+        }];
+      }
+      return [];
+    },
+  }));
+  await module.activity("", 1, new URLSearchParams());
+  assert.equal(globalThis.activityError, "");
+  assert.ok(globalThis.activityHtml.length > 0, "the page rendered");
+  assertInert(globalThis.activityHtml);
 });

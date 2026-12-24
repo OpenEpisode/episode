@@ -205,3 +205,15 @@ test("settings load errors stay in the shared error state", async () => {
   assert.equal(globalThis.notificationError, "settings unavailable");
   globalThis.notificationGetError = null;
 });
+
+test("notification page escapes a hostile status message, tone and settings exactly once", () => {
+  const poison = `"><img src=x onerror=alert(1)> & 'q'`;
+  const html = module.notificationPageHtml(
+    { enabled: true, payload_format: `generic${poison}`, timeout_seconds: `5${poison}`, url_configured: true },
+    { message: poison, tone: poison },
+  );
+  assert.match(html, /&lt;img src=x/i, "the hostile status message is shown, escaped");
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html.replace(/\sonerror="[^"]*"/g, ""), /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, "nothing is double-escaped");
+});

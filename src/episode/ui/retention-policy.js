@@ -15,7 +15,7 @@ function renderPolicyNotice(policy) {
       <strong>${disabled ? "Automatic visual Evidence deletion is disabled" : "Confirm the Evidence retention policy"}</strong>
       <span>${disabled
         ? "OpenEpisode-managed visual Evidence will be retained indefinitely unless it is manually removed. Verify your legal and storage requirements."
-        : `OpenEpisode is automatically deleting managed visual Evidence after ${policy.retention_days} days using its unconfirmed default.`}</span>
+        : `OpenEpisode is automatically deleting managed visual Evidence after ${Number(policy.retention_days)} days using its unconfirmed default.`}</span>
     </div>
     <a href="#system/storage" class="button button-ghost">${disabled ? "Review policy" : "Review and confirm"}</a>`;
 }

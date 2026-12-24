@@ -115,12 +115,12 @@ export function renderDetectionTile(detection) {
     ? `/api/v1/evidence/${encodeURIComponent(detection.snapshot.id)}/thumbnail`
     : "";
   const clock = fmtTime(detection.time);
-  return `<button type="button" class="tl-det-tile" data-det-id="${escHtml(detection.id)}" data-det-event-ids="${escHtml(eventIds.join(","))}" data-det-time="${detection.time}" data-det-type="${escHtml(types.join(","))}" aria-label="${escHtml(label)} at ${clock}">
+  return `<button type="button" class="tl-det-tile" data-det-id="${escHtml(detection.id)}" data-det-event-ids="${escHtml(eventIds.join(","))}" data-det-time="${escHtml(detection.time)}" data-det-type="${escHtml(types.join(","))}" aria-label="${escHtml(label)} at ${clock}">
     ${thumbSrc
       ? `<div class="tl-det-thumb"><img src="${thumbSrc}" loading="lazy" decoding="async" alt="" onerror="this.onerror=null;this.parentElement.remove()"></div>`
       : ""
     }
-    <span class="tl-det-time" data-det-time="${detection.time}" title="${escHtml(relative)}">${clock}</span>
+    <span class="tl-det-time" data-det-time="${escHtml(detection.time)}" title="${escHtml(relative)}">${clock}</span>
     <span class="tl-det-type" data-type="${escHtml(detection.type)}">${escHtml(label)}</span>
   </button>`;
 }

@@ -32,7 +32,11 @@ const dialogsUrl = moduleUrl(`
   export function confirmDialog(config) { globalThis.captureConfirmation = config; }
   export function notify(message, tone) { globalThis.captureNotification = { message, tone }; }
 `);
-const domUrl = moduleUrl(`export function escHtml(value) { return String(value ?? ""); }`);
+const domUrl = moduleUrl(`
+  export function escHtml(value) {
+    return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+  }
+`);
 const formatUrl = moduleUrl(`
   export function fmtShort(value) { return String(value ?? ""); }
   export function plural(value, label) { return value + " " + label + (value === 1 ? "" : "s"); }
@@ -347,4 +351,88 @@ test("profile request errors surface without hiding the rendered UI", async () =
   await module.captureProfiles();
   assert.match(String(globalThis.captureError), /profiles unavailable/);
   globalThis.captureApiError = null;
+});
+
+test("Capture profile edit round trip keeps raw text: shown once, saved without entities", async () => {
+  const poison = `Tom & <img src=x onerror="window.__pwned=1"> "q" 'a'`;
+  const decode = text => text.replaceAll("&lt;", "<").replaceAll("&gt;", ">")
+    .replaceAll("&quot;", '"').replaceAll("&#039;", "'").replaceAll("&amp;", "&");
+  const devices = [{ id: "front", name: poison, area_id: "entrance", device_type: "camera", enabled: true }];
+  const areas = [{ id: "entrance", name: poison }];
+  module.openCaptureProfileEditor(
+    { id: "hostile", name: poison, builtin: false, device_ids: ["front"], event_filter: [] },
+    devices,
+    areas,
+  );
+  const { content, onSubmit } = globalThis.captureDialog;
+  assert.doesNotMatch(content, /<img src=x/i, "no injected element in the editor");
+  assert.doesNotMatch(content, /"\s*onerror=/i, "no injected attribute in the editor");
+  const shown = decode(content.match(/name="name"[^>]*value="([^"]*)"/)[1]);
+  assert.equal(shown, poison, "the form field decodes once to the original name");
+
+  await onSubmit({
+    get: key => ({ name: shown }[key] ?? null),
+    getAll: key => (key === "device_id" ? ["front"] : []),
+  });
+  const { options } = globalThis.captureRequests.at(-1);
+  assert.equal(options.body.name, poison, "the saved name has no rendering entities");
+});
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+
+test("Capture profiles page and sidebar notice escape hostile API text exactly once", async () => {
+  const poisonText = (value, key = "") => {
+    if (typeof value === "string") return /(_at|time)$/.test(key) ? value : value + POISON;
+    if (Array.isArray(value)) return value.map(item => poisonText(item, key));
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([name, item]) => [name, poisonText(item, name)]));
+    }
+    return value;
+  };
+  const saved = globalThis.captureResponses;
+  globalThis.captureResponses = poisonText(structuredClone(saved));
+  try {
+    globalThis.captureHtml = "";
+    await module.captureProfiles();
+    const page = globalThis.captureHtml;
+    await module.refreshCaptureProfileNotice();
+    const notice = globalThis.captureStatus.innerHTML; // title/aria-label are DOM property sets, not markup
+    for (const [name, html] of [["page", page], ["notice", notice]]) {
+      assert.ok(html.length > 50, `${name} rendered`);
+      assert.doesNotMatch(html, /<img src=x/i, `${name}: no injected element`);
+      assert.doesNotMatch(html.replace(/\sonerror="[^"]*"/g, ""), /"\s*onerror=/i, `${name}: no injected attribute`);
+      assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, `${name}: nothing double-escaped`);
+    }
+    assert.match(page, /&lt;img src=x/i, "the hostile profile text is shown, escaped");
+  } finally {
+    globalThis.captureResponses = saved;
+  }
+});
+
+test("Capture profile rows escape the plain-text filter note, and the notice sets raw text properties", async () => {
+  const saved = globalThis.captureResponses;
+  const profile = (id, extra = {}) => ({ id, name: "Night", include_all_devices: false, device_ids: ["front"],
+    builtin: false, active: false, event_filter: [POISON, "motion"], ...extra });
+  globalThis.captureResponses = {
+    ...saved,
+    "/capture-profiles": [saved["/capture-profiles"][0], profile("night")],
+    "/capture-profiles/active": { profile: profile("night", { name: POISON, active: true }), recent_changes: [] },
+  };
+  try {
+    globalThis.captureHtml = "";
+    await module.captureProfiles();
+    const page = globalThis.captureHtml;
+    assert.match(page, /&lt;img src=x/i, "the hostile filter class is shown, escaped, in the profile row");
+    assert.doesNotMatch(page, /<img src=x/i, "no injected element");
+    assert.doesNotMatch(page, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, "nothing double-escaped");
+
+    await module.refreshCaptureProfileNotice();
+    const host = globalThis.captureStatus;
+    assert.ok(host.title.includes(POISON), "title carries the raw text (a DOM property, not markup)");
+    assert.ok(String(host["aria-label"]).includes(POISON), "aria-label carries the raw text");
+    assert.doesNotMatch(host.title, /&(?:amp|lt|gt|quot|#039|#39);/, "title is not entity-escaped");
+    assert.doesNotMatch(host.innerHTML, /<img src=x/i, "the markup copy is escaped");
+  } finally {
+    globalThis.captureResponses = saved;
+  }
 });

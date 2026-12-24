@@ -93,13 +93,13 @@ export async function welcome() {
             "Confirm visual Evidence retention",
             retentionConfirmed
               ? retention.enabled
-                ? `Automatic deletion is enabled after ${retention.retention_days} days.`
+                ? `Automatic deletion is enabled after ${Number(retention.retention_days)} days.`
                 : "Automatic deletion is disabled. A persistent warning will remain visible."
-              : `OpenEpisode is applying its ${retention.retention_days}-day default. Confirm that it is appropriate for your use case and jurisdiction.`,
+              : `OpenEpisode is applying its ${Number(retention.retention_days)}-day default. Confirm that it is appropriate for your use case and jurisdiction.`,
             retentionConfirmed ? "complete" : "active",
             retentionConfirmed
               ? ""
-              : `<div class="onboarding-actions"><button class="button button-primary" type="button" onclick="confirmDefaultRetention(${retention.retention_days})">Confirm ${retention.retention_days} days</button><a href="#system/storage" class="button button-ghost">Review options</a></div>`,
+              : `<div class="onboarding-actions"><button class="button button-primary" type="button" onclick="confirmDefaultRetention(${Number(retention.retention_days)})">Confirm ${Number(retention.retention_days)} days</button><a href="#system/storage" class="button button-ghost">Review options</a></div>`,
           )}
           ${step(
             4,

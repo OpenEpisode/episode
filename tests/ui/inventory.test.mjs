@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { realDomUrl } from "./_real-dom.mjs";
 
 const moduleUrl = source =>
   "data:text/javascript;base64," + Buffer.from(source).toString("base64");
@@ -35,9 +36,7 @@ const dialogsUrl = moduleUrl(`
   export async function confirmDialog() { return true; }
   export function notify() {}
 `);
-const domUrl = moduleUrl(`
-  export function escHtml(value) { return String(value ?? ""); }
-`);
+const domUrl = realDomUrl;
 const formatUrl = moduleUrl(`
   export function titleCase(value) { return String(value ?? ""); }
 `);
@@ -69,6 +68,7 @@ const inventoryUrl = moduleUrl(
 );
 const {
   applicableValidationKeys,
+  openAreaEditor,
   openDeviceEditor,
   preferredManufacturer,
 } = await import(inventoryUrl);
@@ -533,4 +533,108 @@ test("Device editor lists discovered video sources and submits the pinned choice
     globalThis.inventoryRequests[0].options.body.video.recording_source_id,
     "reolink:native:sub",
   );
+});
+
+// A browser decodes an attribute value once when it builds the form field.
+const decodeAttribute = text => text
+  .replaceAll("&lt;", "<").replaceAll("&gt;", ">").replaceAll("&quot;", '"')
+  .replaceAll("&#039;", "'").replaceAll("&amp;", "&");
+
+test("Area edit round trip keeps raw text: shown once, saved without entities", async () => {
+  const original = {
+    id: "garden",
+    name: `Tom & Jerry's <back> "yard"`,
+    location: "Fish &amp; Chips &lt;corner&gt;",
+    enabled: true,
+  };
+  globalThis.inventoryRequests = [];
+  try { openAreaEditor(original, async () => {}); } catch (error) {
+    assert.equal(error.message, "dialog captured");
+  }
+  const { content, onSubmit } = globalThis.inventoryDialog;
+  // Decoding once must restore the original, including entity look-alike text.
+  const attribute = name => decodeAttribute(content.match(new RegExp(`name="${name}"[^>]*value="([^"]*)"`))[1]);
+  assert.equal(attribute("name"), original.name);
+  assert.equal(attribute("location"), original.location);
+
+  const fields = { name: attribute("name"), location: attribute("location"), enabled: "on" };
+  await onSubmit({ get: key => fields[key] ?? null });
+  const { options } = globalThis.inventoryRequests.at(-1);
+  assert.equal(options.body.name, original.name, "saved name has no rendering entities");
+  assert.equal(options.body.location, original.location, "saved location has no rendering entities");
+});
+
+test("Device edit round trip keeps raw text: shown once, saved without entities", async () => {
+  const poison = `Tom & <img src=x onerror="window.__pwned=1"> "q" 'a'`;
+  globalThis.inventoryRequests = [];
+  assert.throws(
+    () => openDeviceEditor(
+      {
+        id: "cam1",
+        name: poison,
+        device_type: "camera",
+        area_id: "entrance",
+        enabled: true,
+        setup_state: "ready",
+        ip_address: "192.0.2.10",
+        identity: { manufacturer: poison, model: poison, firmware_version: poison },
+        event_filter: null,
+      },
+      [{ id: "entrance", name: poison, enabled: true }],
+      async () => {},
+    ),
+    /dialog captured/,
+  );
+  const { content, onSubmit } = globalThis.inventoryDialog;
+  assert.doesNotMatch(content, /<img src=x/i, "no injected element in the editor");
+  assert.doesNotMatch(content, /"\s*onerror=/i, "no injected attribute in the editor");
+  const shown = decodeAttribute(content.match(/name="name"[^>]*value="([^"]*)"/)[1]);
+  assert.equal(shown, poison, "the name field decodes once to the original");
+
+  await onSubmit(new Map([
+    ["name", shown],
+    ["device_type", "camera"],
+    ["area_id", "entrance"],
+    ["ip_address", "192.0.2.10"],
+    ["activity_window_seconds", "30"],
+    ["save_for_later", "on"],
+  ]));
+  const { options } = globalThis.inventoryRequests.at(-1);
+  assert.equal(options.body.name, poison, "the saved name has no rendering entities");
+});
+
+test("every Device editor field shows hostile text once and is inert", async () => {
+  const poison = `"><img src=x onerror=alert(1)> & 'q'`;
+  const device = {
+    id: "cam1", name: `Cam${poison}`, device_type: "camera", area_id: "entrance", enabled: true, setup_state: "ready",
+    ip_address: `192.0.2.10${poison}`, username: `user${poison}`,
+    identity: { manufacturer: `Acme${poison}`, model: `X1${poison}`, firmware_version: `1.0${poison}` },
+    configuration: {
+      manufacturer: `Acme${poison}`,
+      video: { enabled: true, manual_endpoint: true, protocol: `rtsp${poison}`, port: 554, path: `/s${poison}`, endpoint: `rtsp://x${poison}`, recording_mode: `on_event${poison}` },
+      onvif: { enabled: true, protocol: `http${poison}`, port: 80, path: `/o${poison}`, auth_mode: `digest${poison}` },
+      isapi: { enabled: true, protocol: `http${poison}`, port: 80, path: `/i${poison}`, ignore_events: [poison] },
+      hikvision_sdk: { enabled: true, port: 8000, host: `h${poison}` },
+      reolink: { enabled: true, host: `r${poison}`, port: 9000 },
+      episode_policy: { activity_window_seconds: 30, event_filter: [poison] },
+    },
+    event_filter: [poison],
+  };
+  globalThis.inventoryRequests = [];
+  assert.throws(
+    () => openDeviceEditor(device, [{ id: "entrance", name: poison, enabled: true }], async () => {}),
+    /dialog captured/,
+  );
+  const { content } = globalThis.inventoryDialog;
+  assert.doesNotMatch(content, /<img src=x/i, "no injected element anywhere in the editor");
+  assert.doesNotMatch(content.replace(/\sonerror="[^"]*"/g, ""), /"\s*onerror=/i, "no injected attribute");
+
+  const hostileValues = [...content.matchAll(/\svalue="([^"]*)"/g)]
+    .map(match => match[1])
+    .filter(raw => /img src=x/i.test(raw));
+  assert.ok(hostileValues.length >= 6, `several fields carry the hostile value (found ${hostileValues.length})`);
+  for (const raw of hostileValues) {
+    assert.ok(decodeAttribute(raw).includes(poison), "one decode restores the original text");
+    assert.doesNotMatch(raw, /&amp;(?:amp|lt|gt|quot|#039);/i, "not double-escaped");
+  }
 });

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { realDomUrl } from "./_real-dom.mjs";
 
 const moduleUrl = source =>
   "data:text/javascript;base64," + Buffer.from(source).toString("base64");
@@ -8,7 +9,7 @@ const source = await readFile(
   new URL("../../src/episode/ui/event-filter.js", import.meta.url),
   "utf8",
 );
-const domUrl = moduleUrl(`export function escHtml(value) { return String(value ?? ""); }`);
+const domUrl = realDomUrl;
 
 const mod = await import(
   moduleUrl(source.replace('"./dom.js"', JSON.stringify(domUrl)))

@@ -36,11 +36,10 @@ function shortDuration(seconds) {
 }
 
 function renderEvidenceThumbnail(evidence, isImage) {
-  const fallback = isImage
-    ? `this.src='${API}/evidence/${evidence.id}/file'`
-    : "this.hidden=true";
-  return `<img src="${API}/evidence/${evidence.id}/thumbnail" loading="lazy" decoding="async" alt=""
-      onerror="this.onerror=null;${fallback}">`;
+  const id = encodeURIComponent(evidence.id);
+  const fallback = isImage ? `data-fallback-src="${API}/evidence/${id}/file"` : "data-fallback-hide";
+  return `<img src="${API}/evidence/${encodeURIComponent(id)}/thumbnail" loading="lazy" decoding="async" alt=""
+      ${fallback}>`;
 }
 
 function renderExpiredEvidence(evidence) {
@@ -66,7 +65,7 @@ function renderEvidenceItem(evidence, index) {
         <span title="Captured"><svg><use href="icons.svg#clock"></use></svg>${fmtShort(evidence.timestamp)}</span>
         ${duration ? `<span title="Duration"><svg><use href="icons.svg#clock"></use></svg>${shortDuration(duration)}</span>` : ""}
       </div>
-      <a href="#evidence/${evidence.id}" onclick="event.stopPropagation()">Evidence details</a>
+      <a href="#evidence/${escHtml(evidence.id)}" onclick="event.stopPropagation()">Evidence details</a>
     </div>
   </article>`;
 }
@@ -133,8 +132,8 @@ function renderEvidenceBundle(group, items, deviceNames, areaNames) {
               <span title="${isHlsEvidence(evidence) ? "Recording bundle size" : "File size"}"><svg><use href="icons.svg#file"></use></svg>${fmtBytes(evidence.byte_size)}</span>
             </div>
             <div class="evidence-archive-links">
-              <a href="#evidence/${evidence.id}" onclick="event.stopPropagation()">Details</a>
-              ${evidence.event_id ? `<a href="#event/${evidence.event_id}" onclick="event.stopPropagation()">Activity</a>` : ""}
+              <a href="#evidence/${escHtml(evidence.id)}" onclick="event.stopPropagation()">Details</a>
+              ${evidence.event_id ? `<a href="#event/${escHtml(evidence.event_id)}" onclick="event.stopPropagation()">Activity</a>` : ""}
             </div>
           </div>
         </article>`;
@@ -210,7 +209,7 @@ function renderCarousel() {
     mediaHtml = `<video controls autoplay></video><div class="media-playback-status hidden" role="status"></div>`;
   } else if (isImage) {
     mediaHtml = `<div class="carousel-image-frame">
-      <img src="${API}/evidence/${evidence.id}/file" alt="">
+      <img src="${API}/evidence/${encodeURIComponent(evidence.id)}/file" alt="">
       <svg id="carousel-bbox" viewBox="0 0 1 1" preserveAspectRatio="none">
         <rect id="carousel-bbox-rect" x="0" y="0" width="0" height="0" fill="none" stroke="#00C2C7" stroke-width="0.008" stroke-linecap="round">
           <animate attributeName="stroke-opacity" values="1;0.4;1" dur="2s" repeatCount="indefinite"/>
@@ -245,14 +244,14 @@ function renderCarousel() {
       <span><svg><use href="icons.svg#clock"></use></svg>${fmtShort(evidence.timestamp)}</span>
     </div>
     <nav class="carousel-links">
-      <a href="#evidence/${evidence.id}" onclick="closeCarousel()">Evidence details</a>
-      ${evidence.event_id ? `<a href="#event/${evidence.event_id}" onclick="closeCarousel()">Activity</a>` : ""}
-      ${evidence.episode_id ? `<a href="#episode/${evidence.episode_id}" onclick="closeCarousel()">Episode</a>` : ""}
+      <a href="#evidence/${escHtml(evidence.id)}" onclick="closeCarousel()">Evidence details</a>
+      ${evidence.event_id ? `<a href="#event/${escHtml(evidence.event_id)}" onclick="closeCarousel()">Activity</a>` : ""}
+      ${evidence.episode_id ? `<a href="#episode/${escHtml(evidence.episode_id)}" onclick="closeCarousel()">Episode</a>` : ""}
     </nav>`;
 
   if (!isExpired && isImage && evidence.episode_id) {
     const requestId = ++boundingBoxRequest;
-    api("/evidence/" + evidence.id + "/closest-event")
+    api("/evidence/" + encodeURIComponent(evidence.id) + "/closest-event")
       .then(closest => {
         if (requestId !== boundingBoxRequest || !closest?.bounding_box) return;
         const rectangle = document.getElementById("carousel-bbox-rect");

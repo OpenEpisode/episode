@@ -237,3 +237,20 @@ test("a malformed response is an error rather than a successful empty result", a
   assert.match(globalThis.alertHtml, /Alerts could not be loaded/);
   assert.doesNotMatch(globalThis.alertHtml, /No alerts to show for this view/);
 });
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const assertInert = html => {
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, "nothing is double-escaped");
+};
+
+test("alert rows and the alerts page escape hostile values exactly once", () => {
+  const html = module.renderAlertsPage([{
+    id: POISON, severity: "warning", code: POISON, title: POISON, message: POISON,
+    created_at: "2026-10-01T09:00:00Z", device_id: POISON, episode_id: POISON, evidence_id: POISON,
+    playlist_validation: { valid: false, error: POISON },
+    ffmpeg_exit_code: 1,
+  }]);
+  assertInert(html);
+});

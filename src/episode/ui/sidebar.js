@@ -1,6 +1,6 @@
 import { api } from "./api.js";
 import { episodeStateBadge } from "./components.js";
-import { $ } from "./dom.js";
+import { $, escHtml } from "./dom.js";
 import { plural, trunc } from "./format.js";
 
 function statusIndicator(state) {
@@ -27,6 +27,16 @@ export function sidebarAlertsView(alerts = []) {
   </a>`;
 }
 
+export function recentEpisodesView(recent) {
+  return `<div class="label">Recent episodes</div>
+      ${recent.length
+        ? recent.map(episode => {
+            const badge = episodeStateBadge(episode.state);
+            return `<a href="#episode/${escHtml(episode.id)}">${badge ? `${badge} ` : ""}${escHtml(trunc(episode.primary_area_id || "?", 22))}</a>`;
+          }).join("")
+        : '<span class="sidebar-empty">No episodes yet</span>'}`;
+}
+
 export function sidebarStatusView(status) {
   const indicator = statusIndicator(status.state);
   const label = ({
@@ -40,7 +50,7 @@ export function sidebarStatusView(status) {
   return `<a class="sidebar-status sidebar-status-link" href="${href}" title="${title}">
     <span class="dot ${indicator}" aria-hidden="true"></span>
     <span class="label">${label}</span>
-    ${recordings ? `<span class="label sidebar-recording-count">${recordings}</span>` : ""}
+    ${recordings ? `<span class="label sidebar-recording-count">${escHtml(recordings)}</span>` : ""}
     <span class="sidebar-status-action" aria-hidden="true">${status.state === "degraded" ? "Review ›" : "›"}</span>
   </a>`;
 }
@@ -49,13 +59,7 @@ export async function updateRecentEpisodes(list = null) {
   const element = $("#recent-episodes-sidebar");
   try {
     const recent = (list || await api("/episodes?limit=8")).slice(0, 8);
-    element.innerHTML = `<div class="label">Recent episodes</div>
-      ${recent.length
-        ? recent.map(episode => {
-            const badge = episodeStateBadge(episode.state);
-            return `<a href="#episode/${episode.id}">${badge ? `${badge} ` : ""}${trunc(episode.primary_area_id || "?", 22)}</a>`;
-          }).join("")
-        : '<span class="sidebar-empty">No episodes yet</span>'}`;
+    element.innerHTML = recentEpisodesView(recent);
   } catch {
     element.innerHTML = '<div class="label">Recent episodes</div><span class="sidebar-empty">Unavailable</span>';
   }

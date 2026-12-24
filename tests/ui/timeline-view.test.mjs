@@ -14,7 +14,7 @@ const stylesheet = await readFile(
 );
 const emptyUrl = moduleUrl(`
   export const $ = () => null;
-  export const escHtml = value => String(value ?? "");
+  export const escHtml = value => String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
   export async function api() { return []; }
   export async function apiAll() { return []; }
   export function showContent() {}
@@ -100,7 +100,7 @@ const browserHarnessUrl = moduleUrl(`
   let apiHandler = async () => [];
   let cameraOptions = null;
   export function $(selector) { return elements.get(selector) || null; }
-  export function escHtml(value) { return String(value ?? ""); }
+  export function escHtml(value) { return String(value ?? "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;"); }
   export function element(selector) { return elements.get(selector) || null; }
   export function setApiHandler(handler) { apiHandler = handler; }
   export async function api(path) { calls.api.push(path); return apiHandler(path); }
@@ -242,7 +242,7 @@ test("episode context renders a clear empty state", () => {
 
 test("episode context explains when a selected recording has no Episode", () => {
   const html = renderEpisodeContext(null, null, { recordingSelected: true });
-  assert.ok(html.includes("isn't linked to an Episode"));
+  assert.ok(html.includes("isn&#039;t linked to an Episode"), "escaped once; a browser shows isn't");
 });
 
 test("top timeline panels keep a usable height when the player has no recording", () => {
@@ -487,4 +487,21 @@ test("historical dates retain local calendar-day bounds", () => {
   endDate.setDate(endDate.getDate() + 1);
   assert.equal(bounds.dayStart, start);
   assert.equal(bounds.dayEnd, endDate.getTime());
+});
+
+test("Episode context escapes a hostile Episode, Area, Device and Event type exactly once", () => {
+  const poison = `"><img src=x onerror=alert(1)> & 'q'`;
+  const html = renderEpisodeContext(
+    {
+      id: `ep${poison}`, state: `closed${poison}`, primary_area_id: `area${poison}`,
+      start_time: "2026-08-10T12:08:40Z", end_time: "2026-08-10T12:10:00Z",
+      eventTypes: [`motion${poison}`, `human${poison}`], deviceNames: [`cam${poison}`, poison],
+    },
+    `Area${poison}`,
+  );
+  assert.ok(html.length > 50, "the context rendered");
+  assert.match(html, /&lt;img src=x/i, "the hostile text is shown, escaped");
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html.replace(/\sonerror="[^"]*"/g, ""), /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039);/i, "nothing is double-escaped");
 });

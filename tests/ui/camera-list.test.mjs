@@ -169,3 +169,17 @@ test("mountCameraList requests the latest snapshot thumbnail per camera", async 
     "/evidence?device_id=cam-2&evidence_type=snapshot&limit=1",
   ]);
 });
+
+const POISON = `"><img src=x onerror=alert(1)> & 'q'`;
+const assertInert = html => {
+  assert.doesNotMatch(html, /<img src=x/i, "no injected element");
+  assert.doesNotMatch(html, /"\s*onerror=/i, "no injected attribute");
+  assert.doesNotMatch(html, /&amp;(?:amp|lt|gt|quot|#039|#39);/i, "nothing is double-escaped");
+};
+
+test("camera list escapes hostile ids, names and models exactly once", () => {
+  assertInert(renderCameraList([
+    { id: POISON, name: POISON, state: "healthy", identity: { model: POISON } },
+    { id: `b${POISON}`, name: null, state: POISON, identity: {} },
+  ], POISON));
+});
