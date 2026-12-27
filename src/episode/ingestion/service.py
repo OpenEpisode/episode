@@ -162,32 +162,6 @@ class IngestionService:
         receipt: IngestionReceipt,
         payload: bytes,
     ) -> IngestionOutcome:
-        completion = asyncio.get_running_loop().create_future()
-        try:
-            outcome = await self._interpret_delivery(
-                delivery,
-                artifact,
-                receipt,
-                payload,
-                completion=completion,
-            )
-            if not completion.done():
-                completion.set_result(True)
-            return outcome
-        except BaseException:
-            if not completion.done():
-                completion.set_result(False)
-            raise
-
-    async def _interpret_delivery(
-        self,
-        delivery: IngressDelivery | FileIngressDelivery,
-        artifact: RawArtifact,
-        receipt: IngestionReceipt,
-        payload: bytes,
-        *,
-        completion: asyncio.Future[object],
-    ) -> IngestionOutcome:
         envelope = StoredIngressEnvelope(
             receipt_id=receipt.id,
             artifact_id=artifact.id,
@@ -204,31 +178,43 @@ class IngestionService:
             original_filename=delivery.original_filename,
             metadata=delivery.metadata,
         )
+        completion = asyncio.get_running_loop().create_future()
+        cancelled = False
+        persisted = False
         try:
-            dispatches = await self._router.dispatch(envelope, completion=completion)
-        except IngressDispatchCancelled as cancellation:
-            # The raw boundary has already committed. Persist one terminal
-            # cancellation outcome before propagating caller cancellation so
-            # an accepted artifact never remains without handler diagnostics.
-            dispatches = cancellation.results
-            diagnostic_metadata = dict(receipt.metadata)
-            diagnostic_metadata["ingress_handlers"] = [
-                {
-                    "id": dispatch.handler_id,
-                    "state": dispatch.state,
-                    **({"error": dispatch.error} if dispatch.error else {}),
-                }
-                for dispatch in dispatches
-            ]
-            diagnostic_metadata["reason"] = "ingress_handler_cancelled"
-            receipt.status = ReceiptStatus.REJECTED
-            receipt.metadata = diagnostic_metadata
-            await self._persist_receipt(
-                receipt,
-                metadata=diagnostic_metadata,
-                completion=completion,
+            try:
+                dispatches = await self._router.dispatch(envelope, completion=completion)
+            except IngressDispatchCancelled as error:
+                dispatches = error.results
+                cancelled = True
+
+            # Once the handlers settle, device resolution, canonicalization and
+            # the terminal Receipt write must finish together. A cancelled
+            # producer cannot leave an accepted delivery without diagnostics.
+            finish = asyncio.create_task(
+                self._finish_delivery(delivery, artifact, receipt, dispatches, cancelled)
             )
-            raise
+            while not finish.done():
+                try:
+                    await asyncio.shield(finish)
+                except asyncio.CancelledError:
+                    cancelled = True
+            outcome = finish.result()
+            persisted = True
+        finally:
+            completion.set_result(persisted)
+        if cancelled:
+            raise asyncio.CancelledError
+        return outcome
+
+    async def _finish_delivery(
+        self,
+        delivery: IngressDelivery | FileIngressDelivery,
+        artifact: RawArtifact,
+        receipt: IngestionReceipt,
+        dispatches: tuple[IngressDispatchResult, ...],
+        cancelled: bool,
+    ) -> IngestionOutcome:
         claims = [
             dispatch
             for dispatch in dispatches
@@ -254,12 +240,10 @@ class IngestionService:
         dispatch_failed = any(
             dispatch.state in {"failed", "timed_out", "malformed"} for dispatch in dispatches
         )
-        claimed = claims[0] if len(claims) == 1 and not dispatch_failed else None
+        claimed = claims[0] if len(claims) == 1 and not dispatch_failed and not cancelled else None
         handler_result = claimed.result if claimed else None
         status = handler_result.status if handler_result else receipt.status
-        if len(claims) > 1:
-            status = ReceiptStatus.REJECTED
-        elif dispatch_failed:
+        if cancelled or len(claims) > 1 or dispatch_failed:
             status = ReceiptStatus.REJECTED
         if handler_result:
             diagnostic_metadata.update(dict(handler_result.metadata))
@@ -271,6 +255,8 @@ class IngestionService:
             diagnostic_metadata["reason"] = "multiple_ingress_handlers_claimed_delivery"
         elif dispatch_failed:
             diagnostic_metadata["reason"] = "ingress_handler_failed"
+        elif cancelled:
+            diagnostic_metadata["reason"] = "ingress_handler_cancelled"
 
         canonical = None
         evidence = None
@@ -359,10 +345,14 @@ class IngestionService:
 
         receipt.status = status
         receipt.metadata = diagnostic_metadata
-        await self._persist_receipt(
-            receipt,
+        await self._repository.update_ingestion_receipt(
+            receipt.id,
+            status=status,
+            observed_at=receipt.observed_at,
+            device_id=receipt.device_id,
+            area_id=receipt.area_id,
+            external_id=receipt.external_id,
             metadata=diagnostic_metadata,
-            completion=completion,
         )
         return IngestionOutcome(
             receipt=receipt,
@@ -370,42 +360,6 @@ class IngestionService:
             canonical_event=canonical,
             evidence=evidence,
         )
-
-    async def _persist_receipt(
-        self,
-        receipt: IngestionReceipt,
-        *,
-        metadata: dict[str, object],
-        completion: asyncio.Future[object],
-    ) -> None:
-        """Finish the terminal write even when the caller is cancelled."""
-        update = asyncio.create_task(
-            self._repository.update_ingestion_receipt(
-                receipt.id,
-                status=receipt.status,
-                observed_at=receipt.observed_at,
-                device_id=receipt.device_id,
-                area_id=receipt.area_id,
-                external_id=receipt.external_id,
-                metadata=metadata,
-            )
-        )
-        interrupted = False
-        try:
-            while not update.done():
-                try:
-                    await asyncio.shield(update)
-                except asyncio.CancelledError:
-                    interrupted = True
-            await asyncio.shield(update)
-        except BaseException:
-            if not completion.done():
-                completion.set_result(False)
-            raise
-        if not completion.done():
-            completion.set_result(True)
-        if interrupted:
-            raise asyncio.CancelledError
 
     async def _resolve_device(
         self,

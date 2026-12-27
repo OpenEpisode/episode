@@ -1,0 +1,128 @@
+"""Cancellation at the boundary between plugin dispatch and durable outcomes."""
+
+import asyncio
+from dataclasses import replace
+from datetime import datetime, timezone
+
+import pytest
+from test_external_plugins import _lifecycle_manager, _plugin_source
+from test_ingestion import _pipeline, _wait_for
+
+from episode.ingestion.models import EventObservation, IngressDelivery, IngressHandlerResult
+from episode.ingestion.router import IngressHandlerRegistration
+from episode.plugins.deliveries import RawPluginDeliveryStore
+from episode.plugins.manager import PluginManager
+
+
+@pytest.mark.asyncio
+async def test_cancellation_after_dispatch_finishes_claim_before_return(tmp_path, monkeypatch):
+    _, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    resolving = asyncio.Event()
+    release = asyncio.Event()
+    lookup = repository.get_device
+    receipt_ids = []
+    owner = object()
+
+    async def delayed_lookup(device_id):
+        resolving.set()
+        await release.wait()
+        return await lookup(device_id)
+
+    async def claim(envelope):
+        receipt_ids.append(envelope.receipt_id)
+        return IngressHandlerResult(
+            claimed=True,
+            event=EventObservation(
+                timestamp=envelope.received_at,
+                event_type="motion_detection",
+                event_state="active",
+                source="test:camera",
+                device_id="gate-camera",
+                area_id="gate",
+            ),
+        )
+
+    monkeypatch.setattr(repository, "get_device", delayed_lookup)
+    router.register(IngressHandlerRegistration("camera", claim, lambda _: True, owner=owner))
+    task = asyncio.create_task(
+        ingestion.accept(
+            IngressDelivery(
+                source="test:camera",
+                transport="test",
+                received_at=datetime.now(timezone.utc),
+                payload=b"preserved",
+            )
+        )
+    )
+    try:
+        await asyncio.wait_for(resolving.wait(), 2)
+        task.cancel()
+        await asyncio.sleep(0)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        receipt = await repository.get_ingestion_receipt(receipt_ids[0])
+        assert receipt.metadata["ingress_handlers"] == [{"id": "camera", "state": "claimed"}]
+        assert await router.wait_for_owner(owner)
+        assert len(await repository.list_events()) == 1
+    finally:
+        release.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_reconcile_cannot_replace_before_receipt_settles(tmp_path, monkeypatch):
+    _, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    template, _, _, _ = _lifecycle_manager(tmp_path, "pending", _plugin_source())
+    context = replace(
+        template._context,
+        ingress_router=router,
+        raw_delivery_sink=RawPluginDeliveryStore(ingestion),
+    )
+    manager = PluginManager(template._registrations, context)
+    await manager.start()
+    original = manager._plugins[0][1]
+    writing = asyncio.Event()
+    release = asyncio.Event()
+    save = repository.update_ingestion_receipt
+
+    async def delayed_write(*args, **kwargs):
+        writing.set()
+        await release.wait()
+        await save(*args, **kwargs)
+
+    monkeypatch.setattr(repository, "update_ingestion_receipt", delayed_write)
+    task = asyncio.create_task(
+        ingestion.accept(
+            IngressDelivery(
+                source="plugin:pending",
+                transport="plugin",
+                received_at=datetime.now(timezone.utc),
+                payload=b"preserved",
+                device_id="camera",
+                metadata={"plugin_id": "pending"},
+            )
+        )
+    )
+    changed = replace(
+        context, configured_devices=({**context.configured_devices[0], "name": "Renamed"},)
+    )
+    try:
+        await asyncio.wait_for(writing.wait(), 2)
+        reload_task = asyncio.create_task(manager.reconcile(template._registrations, changed))
+        await _wait_for(lambda: original._module_name is None)
+        reload_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reload_task
+        await manager.reconcile(template._registrations, changed)
+        assert manager.statuses()[0]["state"] == "failed"
+        assert not manager._plugins
+        assert router.status("external:pending:events") is None
+    finally:
+        release.set()
+        await task
+        await manager.stop()
+        await engine.stop()
+        await repository.close()
