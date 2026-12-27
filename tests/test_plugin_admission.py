@@ -138,7 +138,10 @@ async def test_timed_out_stop_blocks_replacement_on_reconcile(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_paused_old_submission_cannot_be_claimed_after_reconcile(tmp_path, monkeypatch):
+@pytest.mark.parametrize("admission_mutation", ["reconcile", "remove-unrelated", "replace-same-id"])
+async def test_paused_old_submission_admission_boundaries(
+    tmp_path, monkeypatch, admission_mutation
+):
     _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
     template, _unused_router, _unused_media, _camera = _lifecycle_manager(
         tmp_path,
@@ -164,6 +167,18 @@ async def test_paused_old_submission_cannot_be_claimed_after_reconcile(tmp_path,
     await manager.start()
     original = manager._plugins[0][1]
     original_plugin = original._plugin
+    new_handled = []
+    if admission_mutation == "remove-unrelated":
+        async def unrelated(_delivery):
+            raise AssertionError("the nonmatching handler must not run")
+
+        original_plugin.context.ingress.register(
+            plugin_api.HandlerRegistration(
+                id="unrelated",
+                matcher=lambda _delivery: False,
+                handler=unrelated,
+            )
+        )
     persisted = asyncio.Event()
     release = asyncio.Event()
     saved_receipt_id = None
@@ -194,17 +209,44 @@ async def test_paused_old_submission_cannot_be_claimed_after_reconcile(tmp_path,
     reconcile = None
     try:
         await asyncio.wait_for(persisted.wait(), 2)
-        reconcile = asyncio.create_task(manager.reconcile(template._registrations, changed))
-        await _wait_for(lambda: original._ingress._stopping)
+        if admission_mutation == "reconcile":
+            reconcile = asyncio.create_task(manager.reconcile(template._registrations, changed))
+            await _wait_for(lambda: original._ingress._stopping)
+        elif admission_mutation == "remove-unrelated":
+            original_plugin.context.ingress.unregister("unrelated")
+        else:
+            original_plugin.context.ingress.unregister("events")
+
+            async def replacement_handler(delivery):
+                new_handled.append(delivery.payload)
+                return plugin_api.HandlerResult(claimed=True)
+
+            original_plugin.context.ingress.register(
+                plugin_api.HandlerRegistration(
+                    id="events",
+                    matcher=lambda _delivery: True,
+                    handler=replacement_handler,
+                )
+            )
         release.set()
         await asyncio.gather(submit, return_exceptions=True)
-        await reconcile
-        replacement = manager._plugins[0][1]._plugin
-        assert original_plugin.handled == []
-        assert replacement.handled == []
+        if reconcile is not None:
+            await reconcile
         receipt = await repository.get_ingestion_receipt(saved_receipt_id)
         states = [item["state"] for item in receipt.metadata.get("ingress_handlers", [])]
-        assert set(states) & {"stale", "cancelled"}
+        if admission_mutation == "reconcile":
+            replacement = manager._plugins[0][1]._plugin
+            assert original_plugin.handled == []
+            assert replacement.handled == []
+            assert set(states) & {"stale", "cancelled"}
+        elif admission_mutation == "remove-unrelated":
+            assert original_plugin.handled == [b"old-generation-bytes"]
+            assert states.count("claimed") == 1
+        else:
+            assert original_plugin.handled == []
+            assert new_handled == []
+            assert "stale" in states
+            assert router.status("external:paused-admission:events")["queued"] == 0
     finally:
         release.set()
         await asyncio.gather(submit, return_exceptions=True)
