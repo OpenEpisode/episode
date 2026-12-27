@@ -33,7 +33,6 @@ async def test_stop_task_fences_submission_before_stop_hook_finishes(tmp_path):
     stopping = asyncio.create_task(manager.stop())
     try:
         await asyncio.sleep(0)
-        await asyncio.wait_for(plugin.stop_entered.wait(), 2)
         with pytest.raises(StaleGenerationError):
             await plugin.context.ingress.submit(
                 plugin_api.RawDelivery(
@@ -42,6 +41,7 @@ async def test_stop_task_fences_submission_before_stop_hook_finishes(tmp_path):
                     payload=b"late admission",
                 )
             )
+        await asyncio.wait_for(plugin.stop_entered.wait(), 2)
     finally:
         plugin.stop_release.set()
         await stopping
@@ -58,25 +58,33 @@ async def test_failed_media_first_factory_restores_active_source(tmp_path):
     )
     (plugin_root / "plugin.py").write_text(
         """from pathlib import Path
-from episode.plugin_api import MediaSource, PluginState, PluginStatus
+from episode.plugin_api import (
+    HandlerRegistration, HandlerResult, MediaSource, PluginState, PluginStatus,
+)
 
 class Plugin:
     def __init__(self, context):
         self.context = context
+        self.handled = []
     async def start(self):
-        marker = Path(self.context.plugin_dir) / "fail-replacement"
-        self.context.media.register(MediaSource(
-            device_id=self.context.devices[0].id,
-            stream_uri="rtsp://192.0.2.40/replacement" if marker.exists()
-            else "rtsp://192.0.2.40/original"))
-        if marker.exists():
-            raise RuntimeError("replacement start failed")
+        self.context.ingress.register(HandlerRegistration(
+            id="events", matcher=lambda _: True, handler=self.handle))
+    async def handle(self, delivery):
+        self.handled.append(delivery.payload)
+        return HandlerResult(claimed=True)
     async def stop(self):
         pass
     def status(self):
         return PluginStatus(state=PluginState.READY)
 
 def create_plugin(context):
+    marker = Path(context.plugin_dir) / "fail-replacement"
+    context.media.register(MediaSource(
+        device_id=context.devices[0].id,
+        stream_uri="rtsp://192.0.2.40/replacement" if marker.exists()
+        else "rtsp://192.0.2.40/original"))
+    if marker.exists():
+        raise RuntimeError("replacement factory failed")
     return Plugin(context)
 """
     )
@@ -101,10 +109,11 @@ def create_plugin(context):
     media = context.media_registry
     await manager.start()
     (plugin_root / "fail-replacement").write_text("")
-    replacement = registrations[0].factory(manager._context)
-    with pytest.raises(RuntimeError, match="replacement start failed"):
-        await replacement.start()
+    with pytest.raises(RuntimeError, match="replacement factory failed"):
+        registrations[0].factory(manager._context)
     assert media.get("camera").stream_uri.endswith("/original")
+    assert manager._plugins[0][1]._plugin.handled == []
+    assert context.ingress_router.status("external:media-first:events") is not None
     await manager.stop()
 
 
@@ -191,7 +200,8 @@ async def test_paused_old_submission_cannot_be_claimed_after_reconcile(tmp_path,
         await asyncio.gather(submit, return_exceptions=True)
         await reconcile
         replacement = manager._plugins[0][1]._plugin
-        assert not getattr(replacement, "handled", [])
+        assert original_plugin.handled == []
+        assert replacement.handled == []
         receipt = await repository.get_ingestion_receipt(saved_receipt_id)
         states = [item["state"] for item in receipt.metadata.get("ingress_handlers", [])]
         assert set(states) & {"stale", "cancelled"}
