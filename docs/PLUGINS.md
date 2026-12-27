@@ -282,8 +282,8 @@ Fencing guarantees:
   remove a replacement generation's registrations or media, even though the
   deterministic handler and media identifiers are reused.
 - Media registrations are staged from factory entry until startup succeeds.
-- Plugin submissions retain their generation while the raw delivery is being
-  stored. A replacement cannot claim those bytes. Cancellation during a
+- Plugin submissions retain each registration identity during raw storage.
+  A replacement cannot claim those bytes. Cancellation during a
   committed upload read leaves the artifact intact and the Receipt rejected
   with a reason.
 - A handler completion that arrives after its handler was unregistered is
@@ -292,7 +292,8 @@ Fencing guarantees:
   bounded retired handler diagnostics after unregister.
 - The generation's entrypoint module and its helper submodules are removed
   from `sys.modules` on stop and after manifest, import, factory, or partial
-  startup failures, so a reload always executes fresh code.
+  startup failures. Each load reads the Python entrypoint and package helpers
+  from source, even for same-size edits within one timestamp tick.
 
 These guarantees cover asynchronous lifecycle paths. Episode makes no claim of
 protection against arbitrary synchronous plugin code that never yields to the

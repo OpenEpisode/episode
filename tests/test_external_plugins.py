@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import os
+import py_compile
 import shutil
 import socket
 import sys
@@ -1121,7 +1123,14 @@ def test_failed_two_profile_media_replacement_restores_each_source(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_non_callable_entrypoint_symbol_purges_generation_modules(tmp_path):
+@pytest.mark.parametrize(
+    ("entrypoint", "source"),
+    [
+        ("plugin.py", "create_plugin = 'not-callable'\n"),
+        ("__init__.py", "def __getattr__(name):\n    raise RuntimeError('factory unavailable')\n"),
+    ],
+)
+async def test_invalid_entrypoint_symbol_purges_generation_modules(tmp_path, entrypoint, source):
     # EPI-7 AC #7: a non-callable entrypoint symbol is a factory failure; the
     # generation's module must be purged so a retry loads fresh code.
     plugin_root = tmp_path / "plugins" / "not-callable"
@@ -1135,11 +1144,12 @@ async def test_non_callable_entrypoint_symbol_purges_generation_modules(tmp_path
                 "version": "1.0.0",
                 "plugin_api": "1",
                 "kind": "ingress",
-                "entrypoint": "plugin.py:create_plugin",
+                "entrypoint": f"{entrypoint}:create_plugin",
             }
         )
     )
-    (plugin_root / "plugin.py").write_text("create_plugin = 'not-callable'\n")
+    (plugin_root / entrypoint).write_text(source)
+    finders = list(sys.meta_path)
     registrations = discover_external_plugins(
         tmp_path / "plugins",
         [ExternalPluginConfig(id="not-callable")],
@@ -1160,6 +1170,7 @@ async def test_non_callable_entrypoint_symbol_purges_generation_modules(tmp_path
     await manager.start()
 
     assert manager.statuses()[0]["state"] == PluginState.FAILED
+    assert sys.meta_path == finders
     assert not any(name.startswith("_episode_external_not_callable") for name in sys.modules)
 
 
@@ -1197,7 +1208,8 @@ class Plugin:
     async def stop(self):
         pass
     def status(self):
-        return PluginStatus(state=PluginState.READY, metrics={"marker": helper.MARKER})
+        metrics = {"marker": helper.MARKER, "entry": "start"}
+        return PluginStatus(state=PluginState.READY, metrics=metrics)
 
 def create_plugin(context):
     return Plugin(context)
@@ -1219,6 +1231,19 @@ def create_plugin(context):
             ),
         )
 
+    # Create real timestamp caches even when pytest disables bytecode writes.
+    paths = (plugin_root / "__init__.py", plugin_root / "helper.py")
+    caches = {}
+    stamp = 1_700_000_000
+    for path in paths:
+        os.utime(path, (stamp, stamp))
+        cache = Path(
+            py_compile.compile(
+                str(path), doraise=True, invalidation_mode=py_compile.PycInvalidationMode.TIMESTAMP
+            )
+        )
+        caches[cache] = cache.read_bytes()
+    finders = list(sys.meta_path)
     manager = manager_for()
     await manager.start()
     assert manager.statuses()[0]["metrics"]["marker"] == "first"
@@ -1229,11 +1254,19 @@ def create_plugin(context):
     await manager.stop()
     assert not any(name.startswith(prefix) for name in sys.modules)
 
-    (plugin_root / "helper.py").write_text("MARKER = 'second'\n")
+    assert sys.meta_path == finders
+    entry, helper = paths
+    entry.write_text(entry.read_text().replace('"start"', '"fresh"'))
+    helper.write_text("MARKER = 'other'\n")
+    for path in paths:
+        os.utime(path, (stamp, stamp))
     replacement = manager_for()
     await replacement.start()
-    assert replacement.statuses()[0]["metrics"]["marker"] == "second"
+    assert replacement.statuses()[0]["metrics"]["marker"] == "other"
+    assert replacement.statuses()[0]["metrics"]["entry"] == "fresh"
     await replacement.stop()
+    assert sys.meta_path == finders
+    assert all(path.read_bytes() == data for path, data in caches.items())
     assert not any(name.startswith(prefix) for name in sys.modules)
 
 

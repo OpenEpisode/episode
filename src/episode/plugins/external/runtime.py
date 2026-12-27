@@ -9,6 +9,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from hashlib import sha256
+from importlib.machinery import PathFinder, SourceFileLoader
 
 from episode import plugin_api
 from episode.config import ExternalPluginConfig
@@ -38,6 +39,41 @@ from episode.plugins.provenance import (
 logger = logging.getLogger(__name__)
 
 
+class _PluginSourceLoader(SourceFileLoader):
+    def get_code(self, fullname):
+        # A same-size edit within one second can leave a timestamp cache valid.
+        path = self.get_filename(fullname)
+        return self.source_to_code(self.get_data(path), path)
+
+
+class _PackageSources:
+    """Load Python helpers from source only inside active plugin namespaces."""
+
+    def __init__(self) -> None:
+        self.packages: set[str] = set()
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.partition(".")[0] not in self.packages:
+            return None
+        spec = PathFinder.find_spec(fullname, path, target)
+        if spec is not None and isinstance(spec.loader, SourceFileLoader):
+            spec.loader = _PluginSourceLoader(fullname, spec.origin)
+        return spec
+
+    def track(self, name: str) -> None:
+        if not self.packages:
+            sys.meta_path.insert(0, self)
+        self.packages.add(name)
+
+    def release(self, name: str) -> None:
+        self.packages.discard(name)
+        if not self.packages and self in sys.meta_path:
+            sys.meta_path.remove(self)
+
+
+_package_sources = _PackageSources()
+
+
 def _purge_generation_modules(module_name: str | None) -> None:
     """Remove one generation's entrypoint module and its helper submodules.
 
@@ -46,6 +82,7 @@ def _purge_generation_modules(module_name: str | None) -> None:
     """
     if not module_name:
         return
+    _package_sources.release(module_name)
     prefix = f"{module_name}."
     for name in [
         candidate
@@ -72,6 +109,7 @@ def _load_entrypoint(
     spec = importlib.util.spec_from_file_location(
         module_name,
         manifest.entrypoint_file,
+        loader=_PluginSourceLoader(module_name, str(manifest.entrypoint_file)),
         submodule_search_locations=[str(manifest.entrypoint_file.parent)] if package else None,
     )
     if spec is None or spec.loader is None:
@@ -79,16 +117,17 @@ def _load_entrypoint(
     module = importlib.util.module_from_spec(spec)
     sys.modules[module_name] = module
     try:
+        if package:
+            _package_sources.track(module_name)
         spec.loader.exec_module(module)
+        factory = getattr(module, manifest.entrypoint_symbol, None)
+        if not callable(factory):
+            raise plugin_api.PluginConfigurationError(
+                f"Plugin entrypoint symbol {manifest.entrypoint_symbol!r} is not callable."
+            )
     except BaseException:
         _purge_generation_modules(module_name)
         raise
-    factory = getattr(module, manifest.entrypoint_symbol, None)
-    if not callable(factory):
-        _purge_generation_modules(module_name)
-        raise plugin_api.PluginConfigurationError(
-            f"Plugin entrypoint symbol {manifest.entrypoint_symbol!r} is not callable."
-        )
     return factory, module_name
 
 
