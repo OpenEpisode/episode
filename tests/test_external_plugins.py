@@ -1059,6 +1059,8 @@ def test_delayed_media_cleanup_cannot_remove_new_generation_sources(tmp_path):
     with pytest.raises(StaleGenerationError):
         old.register(plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.40/late"))
 
+    old.close()
+    assert registry.get("camera").stream_uri.endswith("/new")
     new.close()
     assert registry.get("camera") is None
 

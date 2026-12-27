@@ -139,7 +139,9 @@ class _ExternalIngress:
 
     def _ensure_active(self, *, mutating: bool, teardown: bool = False) -> None:
         owner_active = getattr(self._router, "owner_active", None)
-        displaced = callable(owner_active) and not owner_active(self._generation)
+        displaced = callable(owner_active) and not owner_active(
+            self._generation, self._handlers.values()
+        )
         if self._closed or (self._stopping and mutating and not teardown) or (
             displaced and mutating and not teardown
         ):
@@ -297,11 +299,15 @@ class _ExternalIngress:
 
     def status(self, handler_id: str) -> Mapping[str, object] | None:
         owner_active = getattr(self._router, "owner_active", None)
-        if self._closed or (callable(owner_active) and not owner_active(self._generation)):
+        internal_id = self._handlers.get(handler_id)
+        if self._closed or (
+            callable(owner_active)
+            and internal_id is not None
+            and not owner_active(self._generation, (internal_id,))
+        ):
             raise StaleGenerationError(
                 f"Plugin {self._plugin_id!r} runtime generation is no longer active"
             )
-        internal_id = self._handlers.get(handler_id)
         return self._router.status(internal_id) if internal_id else None
 
     def begin_shutdown(self) -> None:
@@ -371,6 +377,7 @@ class _ExternalMedia:
         self._registry = context.media_registry
         self._device_ids = {device.id for device in devices}
         self._registered: set[str] = set()
+        self._registered_sources: set[tuple[str, str]] = set()
         # Shared with the ingress adapter: one token per runtime start.
         # Media registrations are recorded under this owner so a delayed
         # cleanup from a replaced generation cannot remove the active
@@ -394,8 +401,10 @@ class _ExternalMedia:
             )
         if self._registry is None:
             raise plugin_api.PluginConfigurationError("Runtime media registration is unavailable.")
-        displaced = getattr(self._registry, "owner_displaced", None)
-        if callable(displaced) and displaced(self._generation):
+        owner_active = getattr(self._registry, "owner_active", None)
+        if callable(owner_active) and not owner_active(
+            self._generation, self._registered_sources
+        ):
             raise StaleGenerationError(
                 f"Plugin {self._plugin_id!r} runtime generation is no longer active"
             )
@@ -449,9 +458,11 @@ class _ExternalMedia:
         if previous is not None and previous[1] is not self._generation:
             self._previous_sources.setdefault((source.device_id, source_id), previous)
         self._registered.add(source.device_id)
+        self._registered_sources.add((source.device_id, source_id))
 
     def commit(self) -> None:
         self._committed = True
+        self._previous_sources.clear()
 
     def begin_start(self) -> None:
         self._committed = False
@@ -470,6 +481,9 @@ class _ExternalMedia:
                 owner=self._generation,
             )
         self._registered.discard(device_id)
+        self._registered_sources = {
+            key for key in self._registered_sources if key[0] != device_id
+        }
         previous = [
             self._previous_sources.pop(key)
             for key in tuple(self._previous_sources)
@@ -490,6 +504,7 @@ class _ExternalMedia:
         self._closed = True
         devices = tuple(self._registered)
         self._registered.clear()
+        self._registered_sources.clear()
         if self._registry is None:
             return
         for device_id in devices:

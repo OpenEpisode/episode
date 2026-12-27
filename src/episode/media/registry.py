@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass, field, replace
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -178,12 +178,13 @@ class MediaRegistry:
         # delayed cleanup from a replaced generation cannot remove the active
         # generation's media sources.
         self._owners: dict[str, dict[str, object]] = {}
-        # A source identity remembers the owner it displaced until that source
-        # is removed. This bounded state fences late writes from the old adapter.
-        self._displaced_sources: dict[tuple[str, str], object] = {}
 
-    def owner_displaced(self, owner: object) -> bool:
-        return any(previous is owner for previous in self._displaced_sources.values())
+    def owner_active(self, owner: object, source_keys: Iterable[tuple[str, str]] = ()) -> bool:
+        """Check the live source identities still held by one adapter."""
+        return all(
+            self._owners.get(device_id, {}).get(source_id) is owner
+            for device_id, source_id in source_keys
+        )
 
     @staticmethod
     def _descriptor(source: CameraMedia) -> VideoSourceDescriptor:
@@ -214,7 +215,6 @@ class MediaRegistry:
             and existing_owner is not owner
         ):
             previous = (sources[descriptor.id], existing_owner)
-            self._displaced_sources[(source.device_id, descriptor.id)] = existing_owner
         elif descriptor.id in sources and existing_owner is not owner:
             previous = (sources[descriptor.id], existing_owner)
         if descriptor.id not in sources and len(sources) >= MAX_VIDEO_SOURCES_PER_DEVICE:
@@ -340,7 +340,6 @@ class MediaRegistry:
         for source_id in removed:
             sources.pop(source_id, None)
             owners.pop(source_id, None)
-            self._displaced_sources.pop((device_id, source_id), None)
         if owners:
             self._owners[device_id] = owners
         else:

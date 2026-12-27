@@ -154,15 +154,13 @@ class IngressRouter:
         )
         self._trim_retired()
 
-    def owner_active(self, owner: object) -> bool:
-        """Return whether replacement has displaced any entry of ``owner``."""
-        for handler_id, history in self._retired.items():
-            if not any(item.owner is owner for item in history):
-                continue
-            current = self._entries.get(handler_id)
-            if current is not None and current.registration.owner is not owner:
-                return False
-        return True
+    def owner_active(self, owner: object, handler_ids: Iterable[str] = ()) -> bool:
+        """Check the live registrations still held by one adapter."""
+        return all(
+            (entry := self._entries.get(handler_id)) is not None
+            and entry.registration.owner is owner
+            for handler_id in handler_ids
+        )
 
     def fence(self, handler_ids: Iterable[str], *, owner: object) -> None:
         """Stop new dispatch admission for entries owned by ``owner``.
@@ -268,10 +266,14 @@ class IngressRouter:
             return tuple(results)
 
         tasks = [task for _, task in invoked]
+        caller_cancelled = False
         try:
             await asyncio.wait(tasks)
         except asyncio.CancelledError:
             # The caller (for example a shutting-down ingestion task) was
+            # cancelled. Settle the handlers before collecting one shared set
+            # of dispatch results below.
+            caller_cancelled = True
             for entry, task in invoked:
                 if not task.done():
                     if not task.cancelling():
@@ -286,29 +288,6 @@ class IngressRouter:
                     # terminal handler accounting or receipt finalization.
                     continue
             await asyncio.shield(settled)
-            cancelled_results: list[IngressDispatchResult] = []
-            for entry, task in invoked:
-                if task.cancelled():
-                    cancelled_results.append(
-                        IngressDispatchResult(
-                            handler_id=entry.registration.id,
-                            state="cancelled",
-                            error="Handler dispatch was cancelled.",
-                        )
-                    )
-                else:
-                    exception = task.exception()
-                    if exception is None:
-                        cancelled_results.append(task.result())
-                    else:
-                        cancelled_results.append(
-                            IngressDispatchResult(
-                                handler_id=entry.registration.id,
-                                state="failed",
-                                error="Handler failed.",
-                            )
-                        )
-            raise IngressDispatchCancelled(cancelled_results)
         for entry, task in invoked:
             if task.cancelled():
                 results.append(
@@ -340,6 +319,8 @@ class IngressRouter:
                 )
                 continue
             results.append(task.result())
+        if caller_cancelled:
+            raise IngressDispatchCancelled(tuple(results))
         return tuple(results)
 
     async def _invoke(
