@@ -90,6 +90,104 @@ async def test_delivery_is_durable_before_handler_runs(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_cancelled_accept_persists_one_handler_outcome(tmp_path):
+    _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    entered = asyncio.Event()
+    receipt_id = None
+
+    async def blocked(envelope):
+        nonlocal receipt_id
+        receipt_id = envelope.receipt_id
+        entered.set()
+        await asyncio.Event().wait()
+
+    router.register(IngressHandlerRegistration("blocked", blocked, lambda _item: True))
+    job = asyncio.create_task(
+        ingestion.accept(
+            IngressDelivery(
+                source="test:cancel",
+                transport="test",
+                received_at=datetime.now(tz=timezone.utc),
+                payload=b"preserve cancellation",
+            )
+        )
+    )
+    try:
+        await entered.wait()
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        receipt = await repository.get_ingestion_receipt(receipt_id)
+        assert receipt is not None
+        assert receipt.status == ReceiptStatus.REJECTED
+        assert receipt.metadata["reason"] == "ingress_handler_cancelled"
+        assert receipt.metadata["ingress_handlers"] == [
+            {
+                "id": "blocked",
+                "state": "cancelled",
+                "error": "Handler dispatch was cancelled.",
+            }
+        ]
+        artifact = await repository.get_raw_artifact(receipt.artifact_id)
+        assert (
+            artifact is not None
+            and Path(artifact.file_path).read_bytes() == b"preserve cancellation"
+        )
+    finally:
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_repeated_cancel_preserves_finished_and_cancelled_handlers(tmp_path):
+    _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    entered = asyncio.Event()
+    receipt_id = None
+
+    async def fast(_envelope):
+        return IngressHandlerResult(claimed=False)
+
+    async def blocked(envelope):
+        nonlocal receipt_id
+        receipt_id = envelope.receipt_id
+        entered.set()
+        await asyncio.Event().wait()
+
+    router.register(IngressHandlerRegistration("fast", fast, lambda _item: True))
+    router.register(IngressHandlerRegistration("blocked", blocked, lambda _item: True))
+    job = asyncio.create_task(
+        ingestion.accept(
+            IngressDelivery(
+                source="test:repeat-cancel",
+                transport="test",
+                received_at=datetime.now(tz=timezone.utc),
+                payload=b"preserve sibling outcome",
+            )
+        )
+    )
+    try:
+        await entered.wait()
+        job.cancel()
+        await asyncio.sleep(0)
+        job.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await job
+        receipt = await repository.get_ingestion_receipt(receipt_id)
+        assert receipt is not None
+        assert receipt.metadata["ingress_handlers"] == [
+            {"id": "fast", "state": "observed"},
+            {
+                "id": "blocked",
+                "state": "cancelled",
+                "error": "Handler dispatch was cancelled.",
+            },
+        ]
+    finally:
+        await engine.stop()
+        await repository.close()
+
+
+@pytest.mark.asyncio
 async def test_draft_device_preserves_delivery_without_creating_event(tmp_path):
     _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
     device = await repository.get_device("gate-camera")
@@ -272,7 +370,7 @@ async def test_handler_result_matrix_preserves_receipt_and_artifact(
 
     dispatch = router.dispatch
 
-    async def verify_durable_before_dispatch(envelope):
+    async def verify_durable_before_dispatch(envelope, **kwargs):
         stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
         stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
         assert stored_receipt is not None
@@ -281,7 +379,7 @@ async def test_handler_result_matrix_preserves_receipt_and_artifact(
         assert stored_artifact is not None and stored_artifact.sealed
         assert stored_artifact.sha256 == digest
         assert Path(stored_artifact.file_path).read_bytes() == payload
-        return await dispatch(envelope)
+        return await dispatch(envelope, **kwargs)
 
     monkeypatch.setattr(router, "dispatch", verify_durable_before_dispatch)
     router.register(
@@ -837,6 +935,47 @@ async def test_router_retired_counters_survive_same_id_replacement():
 
 
 @pytest.mark.asyncio
+async def test_generation_drain_does_not_cancel_replacement_work():
+    """An old generation's drain is scoped to its own in-flight entries."""
+    router = IngressRouter()
+    old_started = asyncio.Event()
+    new_started = asyncio.Event()
+    release_old = asyncio.Event()
+    release_new = asyncio.Event()
+
+    async def old_handler(_envelope):
+        old_started.set()
+        await release_old.wait()
+        return IngressHandlerResult(claimed=True)
+
+    async def new_handler(_envelope):
+        new_started.set()
+        await release_new.wait()
+        return IngressHandlerResult(claimed=True)
+
+    router.register(
+        IngressHandlerRegistration("same", old_handler, lambda _item: True, owner="old")
+    )
+    old_task = asyncio.create_task(router.dispatch(_router_envelope()))
+    await old_started.wait()
+    router.unregister("same", owner="old")
+    router.register(
+        IngressHandlerRegistration("same", new_handler, lambda _item: True, owner="new")
+    )
+    new_task = asyncio.create_task(router.dispatch(_router_envelope()))
+    await new_started.wait()
+
+    report = await router.drain(["same"], timeout=0.01, owner="old")
+    assert report.cancelled == 1
+    assert not new_task.done()
+    release_new.set()
+    release_old.set()
+    assert (await old_task)[0].state == "cancelled"
+    assert (await new_task)[0].state == "claimed"
+    assert router.status("same")["cancelled"] == 0
+
+
+@pytest.mark.asyncio
 async def test_multiple_handler_claims_are_rejected_without_ordering_side_effects(tmp_path):
     _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
     timestamp = datetime.now(tz=timezone.utc)
@@ -991,9 +1130,9 @@ async def test_ingress_precedence_blocks_observations_and_is_order_independent(
 
     dispatch = router.dispatch
 
-    async def verify_durable_before_dispatch(envelope):
+    async def verify_durable_before_dispatch(envelope, **kwargs):
         await assert_durable(envelope)
-        return await dispatch(envelope)
+        return await dispatch(envelope, **kwargs)
 
     monkeypatch.setattr(router, "dispatch", verify_durable_before_dispatch)
 

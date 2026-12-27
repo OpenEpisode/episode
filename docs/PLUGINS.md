@@ -258,15 +258,21 @@ Every runtime start is one *generation* with a unique owner token carried by
 every registration the generation makes (ingress handlers and media sources).
 Stopping or replacing a plugin follows one ordered sequence:
 
-1. The plugin's `stop()` runs; the generation stops accepting new submissions
-   and registrations at that point.
-2. In-flight ingress dispatches of that generation are drained to a bounded
-   deadline, then the remainder is cancelled. The deadline is the per-plugin
-   `drain_timeout` in its `episode.json` entry (seconds, default 5, at most
-   300). Every durably accepted delivery therefore reaches a bounded outcome:
-   completed, drained, or cancelled.
+1. The manager starts one monotonic shutdown deadline (15 seconds by default)
+   and immediately fences the generation. The plugin's `stop()` hook may finish
+   owned teardown, but it cannot admit new submissions, registrations or
+   dispatches. The hook and drain share the manager budget.
+2. In-flight ingress dispatches of that generation are drained to the smaller
+   of the remaining budget and the per-plugin `drain_timeout` (seconds, default
+   5, at most 300). Episode reserves the final 20% of the manager budget, up to
+   2 seconds, for cancellation, durable terminal outcomes and mandatory
+   cleanup. No fresh drain window starts after the deadline. Every durably
+   accepted delivery therefore reaches one bounded outcome: completed, drained,
+   or cancelled.
 3. Only then are the generation's registrations, media sources, and imported
-   modules released.
+   modules released. If mandatory cleanup cannot be confirmed before the
+   deadline, Episode reports degraded shutdown and must not start an unsafe
+   replacement generation.
 
 Fencing guarantees:
 

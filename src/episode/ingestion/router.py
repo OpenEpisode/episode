@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -53,6 +54,14 @@ class IngressDispatchResult:
     error: str | None = None
 
 
+class IngressDispatchCancelled(asyncio.CancelledError):
+    """Caller cancellation after handler tasks received terminal outcomes."""
+
+    def __init__(self, results: tuple[IngressDispatchResult, ...]) -> None:
+        super().__init__("Ingress dispatch was cancelled")
+        self.results = results
+
+
 @dataclass
 class _HandlerMetrics:
     deliveries: int = 0
@@ -90,6 +99,7 @@ class _HandlerEntry:
         self.registration = registration
         self.metrics = metrics if metrics is not None else _HandlerMetrics()
         self.retired = False
+        self.accepting = True
 
 
 @dataclass(frozen=True)
@@ -110,6 +120,9 @@ class IngressRouter:
         # discard the previous generation's counters (EPI-7 AC #6).
         self._retired: dict[str, list[_HandlerEntry]] = {}
         self._inflight: dict[str, set[tuple[asyncio.Task, _HandlerEntry]]] = {}
+        self._drain_claimed: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
+        self._durable_by_owner: dict[object, set[asyncio.Future[object]]] = {}
+        self._durable_failures: set[object] = set()
 
     def register(self, registration: IngressHandlerRegistration) -> None:
         if registration.id in self._entries:
@@ -133,6 +146,31 @@ class IngressRouter:
         self._retired.setdefault(handler_id, []).append(entry)
         self._trim_retired()
 
+    def fence(self, handler_ids: Iterable[str], *, owner: object) -> None:
+        """Stop new dispatch admission for entries owned by ``owner``.
+
+        Existing invocations remain attached to their entry and can drain.
+        A stale generation has no effect on a replacement registration.
+        """
+        for handler_id in handler_ids:
+            entry = self._entries.get(handler_id)
+            if entry is not None and entry.registration.owner is owner:
+                entry.accepting = False
+
+    def handler_ids(self, *, owner: object) -> tuple[str, ...]:
+        """Return current and in-flight handler ids owned by a generation."""
+        ids = {
+            handler_id
+            for handler_id, entry in self._entries.items()
+            if entry.registration.owner is owner
+        }
+        ids.update(
+            handler_id
+            for handler_id, entries in self._inflight.items()
+            if any(entry.registration.owner is owner for _task, entry in entries)
+        )
+        return tuple(ids)
+
     def _trim_retired(self) -> None:
         # Evict the oldest retired entries (per-id history is chronological)
         # until the bounded history fits again.
@@ -144,7 +182,12 @@ class IngressRouter:
             if not self._retired[oldest_id]:
                 del self._retired[oldest_id]
 
-    async def dispatch(self, envelope: StoredIngressEnvelope) -> tuple[IngressDispatchResult, ...]:
+    async def dispatch(
+        self,
+        envelope: StoredIngressEnvelope,
+        *,
+        completion: asyncio.Future[object] | None = None,
+    ) -> tuple[IngressDispatchResult, ...]:
         # Snapshot registrations before any await so concurrent
         # unregister/reload cannot mutate the dict mid-iteration or orphan a
         # metrics lookup (EPI-7 AC #2).
@@ -152,6 +195,8 @@ class IngressRouter:
         matched: list[_HandlerEntry] = []
         results: list[IngressDispatchResult] = []
         for entry in entries:
+            if not entry.accepting:
+                continue
             try:
                 if entry.registration.matcher(envelope):
                     matched.append(entry)
@@ -173,9 +218,18 @@ class IngressRouter:
         if not matched:
             return tuple(results)
 
+        if completion is not None:
+            for entry in matched:
+                owner = entry.registration.owner
+                if owner is not None:
+                    self._durable_by_owner.setdefault(owner, set()).add(completion)
+                    completion.add_done_callback(
+                        lambda future, owner=owner: self._untrack_durable(owner, future)
+                    )
+
         invoked: list[tuple[_HandlerEntry, asyncio.Task]] = []
         for entry in matched:
-            if entry.retired:
+            if not entry.accepting or entry.retired:
                 # The handler's generation stopped between the snapshot and
                 # invocation; the delivery stays durably preserved and is
                 # recorded as rejected for this handler instead of being run.
@@ -200,13 +254,43 @@ class IngressRouter:
             await asyncio.wait(tasks)
         except asyncio.CancelledError:
             # The caller (for example a shutting-down ingestion task) was
-            # cancelled. Bound the in-flight work and propagate.
             for entry, task in invoked:
                 if not task.done():
+                    if not task.cancelling():
+                        entry.metrics.cancelled += 1
                     task.cancel()
-                    entry.metrics.cancelled += 1
-            await asyncio.gather(*tasks, return_exceptions=True)
-            raise
+            settled = asyncio.ensure_future(asyncio.gather(*tasks, return_exceptions=True))
+            while not settled.done():
+                try:
+                    await asyncio.shield(settled)
+                except asyncio.CancelledError:
+                    # A repeated caller cancellation must not interrupt
+                    # terminal handler accounting or receipt finalization.
+                    continue
+            await asyncio.shield(settled)
+            cancelled_results: list[IngressDispatchResult] = []
+            for entry, task in invoked:
+                if task.cancelled():
+                    cancelled_results.append(
+                        IngressDispatchResult(
+                            handler_id=entry.registration.id,
+                            state="cancelled",
+                            error="Handler dispatch was cancelled.",
+                        )
+                    )
+                else:
+                    exception = task.exception()
+                    if exception is None:
+                        cancelled_results.append(task.result())
+                    else:
+                        cancelled_results.append(
+                            IngressDispatchResult(
+                                handler_id=entry.registration.id,
+                                state="failed",
+                                error="Handler failed.",
+                            )
+                        )
+            raise IngressDispatchCancelled(cancelled_results)
         for entry, task in invoked:
             if task.cancelled():
                 results.append(
@@ -338,7 +422,13 @@ class IngressRouter:
             result=result,
         )
 
-    async def drain(self, handler_ids: Iterable[str], timeout: float) -> DrainReport:
+    async def drain(
+        self,
+        handler_ids: Iterable[str],
+        timeout: float,
+        *,
+        owner: object | None = None,
+    ) -> DrainReport:
         """Wait for in-flight dispatches of ``handler_ids``, then cancel the rest.
 
         This is the drain step of the plugin stop/reload ordering: stop
@@ -354,7 +444,7 @@ class IngressRouter:
         deadline = loop.time() + timeout
         drained = 0
         while True:
-            pending = self._pending(ids)
+            pending = self._pending(ids, owner=owner)
             if not pending:
                 break
             remaining = deadline - loop.time()
@@ -363,29 +453,70 @@ class IngressRouter:
             try:
                 done, _ = await asyncio.wait([task for task, _ in pending], timeout=remaining)
             except asyncio.CancelledError:
-                self._cancel_pending(ids)
+                self._cancel_pending(ids, owner=owner)
                 raise
             for task, entry in pending:
-                if task in done:
+                if task in done and task not in self._drain_claimed:
+                    self._drain_claimed.add(task)
                     entry.metrics.drained += 1
-            drained += len(done)
+                    drained += 1
 
-        cancelled = self._cancel_pending(ids)
+        cancelled = self._cancel_pending(ids, owner=owner)
         return DrainReport(drained=drained, cancelled=cancelled)
 
-    def _pending(self, ids: set[str]) -> list[tuple[asyncio.Task, _HandlerEntry]]:
+    async def wait_for_owner(self, owner: object, deadline: float | None = None) -> bool:
+        """Wait for matched deliveries owned by one generation to finalize."""
+        loop = asyncio.get_running_loop()
+        while True:
+            if owner in self._durable_failures:
+                self._durable_failures.discard(owner)
+                self._durable_by_owner.pop(owner, None)
+                return False
+            tracked = set(self._durable_by_owner.get(owner, ()))
+            if any(future.done() and future.result() is False for future in tracked):
+                self._durable_failures.discard(owner)
+                self._durable_by_owner.pop(owner, None)
+                return False
+            pending = {future for future in tracked if not future.done()}
+            if not pending:
+                self._durable_by_owner.pop(owner, None)
+                return True
+            timeout = None
+            if deadline is not None:
+                timeout = max(0.0, deadline - loop.time())
+                if timeout <= 0:
+                    return False
+            _done, pending = await asyncio.wait(pending, timeout=timeout)
+            if pending:
+                return False
+
+    def cancel(self, handler_ids: Iterable[str], *, owner: object) -> int:
+        """Cancel owned work immediately when the shutdown deadline expires."""
+        return self._cancel_pending(set(handler_ids), owner=owner)
+
+    def _pending(
+        self,
+        ids: set[str],
+        *,
+        owner: object | None = None,
+    ) -> list[tuple[asyncio.Task, _HandlerEntry]]:
         return [
             (task, entry)
             for handler_id in ids
             for task, entry in self._inflight.get(handler_id, ())
-            if not task.done()
+            if not task.done() and (owner is None or entry.registration.owner is owner)
         ]
 
-    def _cancel_pending(self, ids: set[str]) -> int:
-        pending = self._pending(ids)
+    def _cancel_pending(self, ids: set[str], *, owner: object | None = None) -> int:
+        pending = [
+            (task, entry)
+            for task, entry in self._pending(ids, owner=owner)
+            if not task.cancelling()
+        ]
         for task, entry in pending:
+            if not task.cancelling():
+                entry.metrics.cancelled += 1
             task.cancel()
-            entry.metrics.cancelled += 1
         return len(pending)
 
     def _track_inflight(
@@ -396,6 +527,17 @@ class IngressRouter:
     ) -> None:
         self._inflight.setdefault(handler_id, set()).add((task, entry))
         task.add_done_callback(lambda _task: self._untrack_inflight(handler_id, _task))
+
+    def _untrack_durable(self, owner: object, future: asyncio.Future[object]) -> None:
+        futures = self._durable_by_owner.get(owner)
+        if not futures:
+            return
+        failed = future.done() and future.result() is False
+        futures.discard(future)
+        if not futures:
+            self._durable_by_owner.pop(owner, None)
+        if failed:
+            self._durable_failures.add(owner)
 
     def _untrack_inflight(self, handler_id: str, task: asyncio.Task) -> None:
         tracked = self._inflight.get(handler_id)

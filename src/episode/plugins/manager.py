@@ -118,6 +118,7 @@ class PluginManager:
         self._statuses: dict[str, PluginStatus] = {}
         self._inventory_snapshots: dict[str, object] = {}
         self._pending_reconcile_ids: set[str] = set()
+        self._unsafe_shutdown_ids: set[str] = set()
         self.configure(registrations, context)
 
     def configure(
@@ -274,6 +275,19 @@ class PluginManager:
 
         for registration in new_registrations:
             if registration.id in changed_ids:
+                if registration.id in self._unsafe_shutdown_ids:
+                    self._statuses[registration.id] = PluginStatus(
+                        id=registration.id,
+                        name=registration.name,
+                        kind=registration.kind,
+                        state=PluginState.FAILED,
+                        version=registration.installed_version,
+                        error=(
+                            "Plugin replacement is blocked because shutdown could not "
+                            "confirm durable outcomes. Restart Episode after recovery."
+                        ),
+                    )
+                    continue
                 try:
                     await self._start_registration(registration, stop_all_on_cancel=False)
                 except asyncio.CancelledError:
@@ -308,6 +322,19 @@ class PluginManager:
                 registration.id,
                 registration.unavailable_state,
                 registration.unavailable_error,
+            )
+            return
+        if registration.id in self._unsafe_shutdown_ids:
+            self._statuses[registration.id] = PluginStatus(
+                id=registration.id,
+                name=registration.name,
+                kind=registration.kind,
+                state=PluginState.FAILED,
+                version=registration.installed_version,
+                error=(
+                    "Plugin replacement is blocked because shutdown could not confirm "
+                    "durable outcomes. Restart Episode after recovery."
+                ),
             )
             return
         logger.info("Starting configured plugin %s", registration.id)
@@ -384,6 +411,7 @@ class PluginManager:
         plugin: ManagedPlugin,
     ) -> None:
         try:
+            self._set_shutdown_budget(plugin)
             await _bounded(plugin.stop(), self._shutdown_timeout)
         except _PluginLifecycleTimeoutError:
             logger.warning(
@@ -396,6 +424,18 @@ class PluginManager:
             raise
         except Exception:
             logger.exception("Plugin %s failed during shutdown", registration.id)
+        if getattr(plugin, "shutdown_degraded", False):
+            self._unsafe_shutdown_ids.add(registration.id)
+            self._statuses[registration.id] = PluginStatus(
+                id=registration.id,
+                name=registration.name,
+                kind=registration.kind,
+                state=PluginState.FAILED,
+                version=registration.installed_version,
+                error=(
+                    "Plugin shutdown could not confirm durable outcomes; replacement is blocked."
+                ),
+            )
 
     @staticmethod
     def _inventory_changed(
@@ -508,6 +548,7 @@ class PluginManager:
         if plugin is None:
             return
         try:
+            self._set_shutdown_budget(plugin)
             await _bounded(plugin.stop(), self._shutdown_timeout)
         except _PluginLifecycleTimeoutError:
             logger.warning(
@@ -527,6 +568,7 @@ class PluginManager:
         cancellation: asyncio.CancelledError | None = None
         for registration, plugin in plugins:
             try:
+                self._set_shutdown_budget(plugin)
                 await _bounded(plugin.stop(), self._shutdown_timeout)
             except _PluginLifecycleTimeoutError:
                 logger.warning(
@@ -539,8 +581,29 @@ class PluginManager:
                 logger.warning("Plugin %s was cancelled during shutdown", registration.id)
             except Exception:
                 logger.exception("Plugin %s failed during shutdown", registration.id)
+            if getattr(plugin, "shutdown_degraded", False):
+                self._unsafe_shutdown_ids.add(registration.id)
+                self._statuses[registration.id] = PluginStatus(
+                    id=registration.id,
+                    name=registration.name,
+                    kind=registration.kind,
+                    state=PluginState.FAILED,
+                    version=registration.installed_version,
+                    error=(
+                        "Plugin shutdown could not confirm durable outcomes; "
+                        "replacement is blocked."
+                    ),
+                )
         if cancellation:
             raise cancellation
+
+    def _set_shutdown_budget(self, plugin: ManagedPlugin) -> None:
+        setter = getattr(plugin, "set_shutdown_budget", None)
+        if not callable(setter):
+            return
+        budget = self._shutdown_timeout
+        reserve = min(2.0, budget * 0.2)
+        setter(asyncio.get_running_loop().time() + budget, reserve)
 
     @staticmethod
     def _validate_status(

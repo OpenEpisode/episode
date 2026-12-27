@@ -6,11 +6,12 @@ import json
 import shutil
 import socket
 import sys
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
+from test_ingestion import _pipeline, _router_envelope, _wait_for
 
 from episode import plugin_api
 from episode.config import EpisodeConfig, ExternalPluginConfig
@@ -609,7 +610,7 @@ def create_plugin(context):
     ingestion = IngestionService(config.data_dir, repository, engine, router)
     dispatch = router.dispatch
 
-    async def verify_raw_first(envelope):
+    async def verify_raw_first(envelope, **kwargs):
         stored_receipt = await repository.get_ingestion_receipt(envelope.receipt_id)
         stored_artifact = await repository.get_raw_artifact(envelope.artifact_id)
         assert stored_receipt is not None
@@ -618,7 +619,7 @@ def create_plugin(context):
         assert stored_artifact is not None and stored_artifact.sealed
         assert stored_artifact.sha256 == hashlib.sha256(payload).hexdigest()
         assert Path(stored_artifact.file_path).read_bytes() == payload == envelope.payload
-        return await dispatch(envelope)
+        return await dispatch(envelope, **kwargs)
 
     monkeypatch.setattr(router, "dispatch", verify_raw_first)
     registrations = discover_external_plugins(
@@ -1052,7 +1053,6 @@ def test_delayed_media_cleanup_cannot_remove_new_generation_sources(tmp_path):
     assert registry.get("camera") is not None
     assert registry.get("camera").stream_uri.endswith("/new")
 
-    old.close()
     current = registry.get("camera")
     assert current is not None and current.stream_uri.endswith("/new")
 
@@ -1419,3 +1419,204 @@ async def test_stop_drains_with_the_configured_timeout(tmp_path, monkeypatch):
     await manager.stop()
 
     assert seen == [7.5]
+
+
+def test_fenced_generation_rejects_admission_without_running_matchers(tmp_path):
+    router = IngressRouter()
+    media = MediaRegistry()
+    sent = []
+    device = plugin_api.DeviceConfig(
+        id="camera", name="Camera", device_type="camera", area_id="garden"
+    )
+    ingress = _ExternalIngress(
+        "fenced",
+        "device",
+        PluginContext(
+            tmp_path,
+            raw_delivery_sink=lambda delivery: sent.append(delivery),
+            ingress_router=router,
+            media_registry=media,
+        ),
+        (device,),
+        generation="fenced-generation",
+    )
+    matched = []
+
+    async def handler(_delivery):
+        return plugin_api.HandlerResult(claimed=False)
+
+    ingress.register(
+        plugin_api.HandlerRegistration(
+            id="events",
+            matcher=lambda _delivery: matched.append(True) or True,
+            handler=handler,
+        )
+    )
+    ingress.begin_shutdown()
+    with pytest.raises(StaleGenerationError):
+        asyncio.run(
+            ingress.submit(
+                plugin_api.RawDelivery(
+                    device_id="camera",
+                    received_at=datetime.now(timezone.utc),
+                    payload=b"late",
+                )
+            )
+        )
+    with pytest.raises(StaleGenerationError):
+        ingress.register(
+            plugin_api.HandlerRegistration(id="late", matcher=lambda _item: False, handler=handler)
+        )
+    assert asyncio.run(router.dispatch(_router_envelope())) == ()
+    assert matched == []
+    ingress.unregister("events")
+    ingress.close()
+
+
+@pytest.mark.asyncio
+async def test_failed_replacement_preserves_active_package_modules(tmp_path):
+    plugin_root = tmp_path / "plugins" / "overlap-package"
+    plugin_root.mkdir(parents=True)
+    (plugin_root / "episode-plugin.json").write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "id": "overlap-package",
+                "name": "Overlap package",
+                "version": "1.0.0",
+                "plugin_api": "1",
+                "kind": "ingress",
+                "entrypoint": "__init__.py:create_plugin",
+            }
+        )
+    )
+    (plugin_root / "helper.py").write_text("MARKER = 'active'\n")
+    (plugin_root / "__init__.py").write_text(
+        """from . import helper
+from episode.plugin_api import HandlerRegistration, HandlerResult, PluginState, PluginStatus
+
+class Plugin:
+    def __init__(self, context): self.context = context
+    async def start(self):
+        self.context.ingress.register(
+            HandlerRegistration(id='events', matcher=lambda _: True, handler=self.handle)
+        )
+    async def handle(self, _delivery): return HandlerResult(claimed=False)
+    async def stop(self): pass
+    def status(self):
+        return PluginStatus(state=PluginState.READY, metrics={'marker': helper.MARKER})
+
+def create_plugin(context): return Plugin(context)
+"""
+    )
+    registration = discover_external_plugins(
+        tmp_path / "plugins", [ExternalPluginConfig(id="overlap-package")]
+    )[0]
+    context = PluginContext(
+        tmp_path / "plugins", ingress_router=IngressRouter(), raw_delivery_sink=lambda _: None
+    )
+    active = registration.factory(context)
+    await active.start()
+    active_modules = tuple(
+        name for name in sys.modules if name.startswith("_episode_external_overlap_package")
+    )
+    replacement = registration.factory(context)
+    with pytest.raises(ValueError):
+        await replacement.start()
+    assert all(name in sys.modules for name in active_modules)
+    assert context.ingress_router.status("external:overlap-package:events") is not None
+    await active.stop()
+
+
+@pytest.mark.asyncio
+async def test_manager_deadline_fences_and_cancels_before_return(tmp_path):
+    manager, router, media, _camera = _lifecycle_manager(
+        tmp_path,
+        "deadline-fence",
+        _plugin_source(stop_body="await asyncio.Event().wait()").replace(
+            "return HandlerResult(claimed=True)",
+            "await asyncio.Event().wait()\n        return HandlerResult(claimed=True)",
+        ),
+        drain_timeout=10.0,
+    )
+    manager._shutdown_timeout = 0.2
+    await manager.start()
+    dispatch = asyncio.create_task(
+        router.dispatch(
+            replace(
+                _router_envelope(),
+                transport="plugin",
+                device_id="camera",
+                metadata={"plugin_id": "deadline-fence"},
+            )
+        )
+    )
+    await _wait_for(
+        lambda: (router.status("external:deadline-fence:events") or {}).get("queued") == 1
+    )
+    await manager.stop()
+    assert router.status("external:deadline-fence:events") is None
+    assert media.get("camera") is None
+    await asyncio.sleep(0)
+    assert dispatch.done()
+    assert dispatch.result()[0].state == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_manager_cleanup_reserve_waits_for_durable_receipt(tmp_path):
+    _config, repository, engine, router, ingestion = await _pipeline(tmp_path)
+    template = _plugin_source().replace(
+        "return HandlerResult(claimed=True)",
+        "self.entered.set()\n        await self.release.wait()\n"
+        "        return HandlerResult(claimed=True)",
+    )
+    probe, _unused_router, _unused_media, _camera = _lifecycle_manager(
+        tmp_path, "durable-reserve", template, drain_timeout=9
+    )
+    context = replace(
+        probe._context,
+        ingress_router=router,
+        raw_delivery_sink=RawPluginDeliveryStore(ingestion),
+    )
+    manager = PluginManager(probe._registrations, context, shutdown_timeout=0.45)
+    await manager.start()
+    plugin = manager._plugins[0][1]._plugin
+    plugin.entered = asyncio.Event()
+    plugin.release = asyncio.Event()
+    writes = []
+    save = repository.update_ingestion_receipt
+
+    async def delayed_save(*args, **kwargs):
+        await asyncio.sleep(0.025)
+        await save(*args, **kwargs)
+        writes.append(kwargs["metadata"]["ingress_handlers"])
+
+    repository.update_ingestion_receipt = delayed_save
+    job = asyncio.create_task(
+        ingestion.accept(
+            IngressDelivery(
+                source="plugin:durable-reserve",
+                transport="plugin",
+                received_at=datetime.now(timezone.utc),
+                payload=b"durable outcome",
+                device_id="camera",
+                metadata={"plugin_id": "durable-reserve"},
+            )
+        )
+    )
+    try:
+        await asyncio.wait_for(plugin.entered.wait(), 1)
+        await manager.stop()
+        assert writes == [[
+            {
+                "id": "external:durable-reserve:events",
+                "state": "cancelled",
+                "error": "Handler dispatch was cancelled.",
+            }
+        ]]
+        assert job.done()
+    finally:
+        plugin.release.set()
+        await manager.stop()
+        await engine.stop()
+        await repository.close()
