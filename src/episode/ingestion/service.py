@@ -12,6 +12,7 @@ from episode.domain.models import Event, Evidence, IngestionReceipt, RawArtifact
 from episode.engine.engine import CanonicalEventResult, DeviceNeedsSetupError, EpisodeEngine
 from episode.ingestion.models import FileIngressDelivery, IngressDelivery, StoredIngressEnvelope
 from episode.ingestion.router import (
+    IngressAdmission,
     IngressDispatchCancelled,
     IngressDispatchResult,
     IngressRouter,
@@ -71,10 +72,8 @@ class IngestionService:
         if len(delivery.payload) > self._max_payload_bytes:
             raise ValueError("Ingress delivery exceeds the configured safety limit")
 
-        admitted_ids = (
-            self._router.admitted_ids(delivery.generation)
-            if delivery.generation is not None
-            else ()
+        admissions = (
+            self._router.admissions(delivery.generation) if delivery.generation is not None else ()
         )
         transport = _safe_component(delivery.transport, "unknown")
         source = _safe_component(delivery.source, "delivery")
@@ -106,7 +105,7 @@ class IngestionService:
             },
         )
 
-        return await self._persist_and_dispatch(delivery, artifact, receipt, admitted_ids)
+        return await self._persist_and_dispatch(delivery, artifact, receipt, admissions)
 
     async def accept_file(self, delivery: FileIngressDelivery) -> IngestionOutcome:
         """Preserve an uploaded file before exposing its bytes to plugin handlers."""
@@ -169,7 +168,7 @@ class IngestionService:
         delivery: IngressDelivery | FileIngressDelivery,
         artifact: RawArtifact,
         receipt: IngestionReceipt,
-        admitted_ids: tuple[str, ...] = (),
+        admissions: tuple[IngressAdmission, ...] = (),
     ) -> IngestionOutcome:
         generation = delivery.generation if isinstance(delivery, IngressDelivery) else None
         completion = asyncio.get_running_loop().create_future()
@@ -195,7 +194,7 @@ class IngestionService:
                         envelope,
                         completion=completion,
                         generation=generation,
-                        admitted_ids=admitted_ids,
+                        admissions=admissions,
                     )
                 except IngressDispatchCancelled as error:
                     dispatches = error.results

@@ -169,6 +169,7 @@ async def test_paused_old_submission_admission_boundaries(
     original_plugin = original._plugin
     new_handled = []
     if admission_mutation == "remove-unrelated":
+
         async def unrelated(_delivery):
             raise AssertionError("the nonmatching handler must not run")
 

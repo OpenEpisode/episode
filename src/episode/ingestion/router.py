@@ -83,6 +83,14 @@ class _HandlerMetrics:
     retired_at: datetime | None = None
 
 
+@dataclass(frozen=True)
+class IngressAdmission:
+    """Identify a registration across raw persistence without retaining its callback."""
+
+    handler_id: str
+    metrics: _HandlerMetrics
+
+
 class _HandlerEntry:
     """One handler registration paired with its metrics owner.
 
@@ -173,10 +181,10 @@ class IngressRouter:
             if entry is not None and entry.registration.owner is owner:
                 entry.accepting = False
 
-    def admitted_ids(self, owner: object) -> tuple[str, ...]:
+    def admissions(self, owner: object) -> tuple[IngressAdmission, ...]:
         """Capture live registrations in dispatch order before raw persistence."""
         return tuple(
-            handler_id
+            IngressAdmission(handler_id, entry.metrics)
             for handler_id, entry in self._entries.items()
             if entry.registration.owner is owner and entry.accepting
         )
@@ -218,27 +226,32 @@ class IngressRouter:
         *,
         completion: asyncio.Future[object] | None = None,
         generation: object | None = None,
-        admitted_ids: tuple[str, ...] = (),
+        admissions: tuple[IngressAdmission, ...] = (),
     ) -> tuple[IngressDispatchResult, ...]:
         # Snapshot registrations before any await so concurrent
         # unregister/reload cannot mutate the dict mid-iteration or orphan a
         # metrics lookup (EPI-7 AC #2).
-        entries = tuple(self._entries.values())
-        if generation is not None:
-            # Raw persistence can span a reload. Never let a replacement
-            # generation interpret an earlier generation's submission.
-            owned = [self._entries.get(handler_id) for handler_id in admitted_ids]
-            if any(
-                entry is None or not entry.accepting or entry.registration.owner is not generation
-                for entry in owned
-            ):
-                return tuple(
-                    IngressDispatchResult(handler_id=handler_id, state="stale")
-                    for handler_id in admitted_ids
-                )
-            entries = tuple(entry for entry in owned if entry is not None)
-        matched: list[_HandlerEntry] = []
         results: list[IngressDispatchResult] = []
+        if generation is None:
+            entries = list(self._entries.values())
+        else:
+            # Even within one generation, an id can be reused during storage.
+            # Each registration has its own metrics object for its lifetime.
+            entries = []
+            for admission in admissions:
+                entry = self._entries.get(admission.handler_id)
+                if (
+                    entry is None
+                    or not entry.accepting
+                    or entry.registration.owner is not generation
+                    or entry.metrics is not admission.metrics
+                ):
+                    results.append(
+                        IngressDispatchResult(handler_id=admission.handler_id, state="stale")
+                    )
+                else:
+                    entries.append(entry)
+        matched: list[_HandlerEntry] = []
         for entry in entries:
             if not entry.accepting:
                 continue
