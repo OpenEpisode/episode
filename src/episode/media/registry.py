@@ -178,16 +178,12 @@ class MediaRegistry:
         # delayed cleanup from a replaced generation cannot remove the active
         # generation's media sources.
         self._owners: dict[str, dict[str, object]] = {}
-        # Retired source identities are bounded by the registered source set.
-        # They permit an orderly replacement after the old adapter fences, and
-        # disappear when the identity is replaced or removed.
-        self._retired_sources: dict[tuple[str, str], object] = {}
+        # A source identity remembers the owner it displaced until that source
+        # is removed. This bounded state fences late writes from the old adapter.
+        self._displaced_sources: dict[tuple[str, str], object] = {}
 
-    def retire_owner(self, owner: object) -> None:
-        for device_id, owners in self._owners.items():
-            for source_id, current in owners.items():
-                if current is owner:
-                    self._retired_sources[(device_id, source_id)] = owner
+    def owner_displaced(self, owner: object) -> bool:
+        return any(previous is owner for previous in self._displaced_sources.values())
 
     @staticmethod
     def _descriptor(source: CameraMedia) -> VideoSourceDescriptor:
@@ -218,7 +214,7 @@ class MediaRegistry:
             and existing_owner is not owner
         ):
             previous = (sources[descriptor.id], existing_owner)
-            self._retired_sources.pop((source.device_id, descriptor.id), None)
+            self._displaced_sources[(source.device_id, descriptor.id)] = existing_owner
         elif descriptor.id in sources and existing_owner is not owner:
             previous = (sources[descriptor.id], existing_owner)
         if descriptor.id not in sources and len(sources) >= MAX_VIDEO_SOURCES_PER_DEVICE:
@@ -344,7 +340,7 @@ class MediaRegistry:
         for source_id in removed:
             sources.pop(source_id, None)
             owners.pop(source_id, None)
-            self._retired_sources.pop((device_id, source_id), None)
+            self._displaced_sources.pop((device_id, source_id), None)
         if owners:
             self._owners[device_id] = owners
         else:

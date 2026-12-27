@@ -1056,8 +1056,53 @@ def test_delayed_media_cleanup_cannot_remove_new_generation_sources(tmp_path):
     current = registry.get("camera")
     assert current is not None and current.stream_uri.endswith("/new")
 
+    with pytest.raises(StaleGenerationError):
+        old.register(plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.40/late"))
+
     new.close()
     assert registry.get("camera") is None
+
+
+def test_failed_two_profile_media_replacement_restores_each_source(tmp_path):
+    registry = MediaRegistry()
+    camera = plugin_api.DeviceConfig(
+        id="camera",
+        name="Camera",
+        device_type="camera",
+        area_id="garden",
+    )
+
+    def adapter(generation: str) -> _ExternalMedia:
+        return _ExternalMedia(
+            "camera-plugin",
+            PluginContext(tmp_path, media_registry=registry),
+            (camera,),
+            generation=generation,
+        )
+
+    def source(source_id: str, uri: str) -> plugin_api.MediaSource:
+        return plugin_api.MediaSource(
+            device_id="camera",
+            stream_uri=uri,
+            video_source=plugin_api.VideoSourceInfo(id=source_id, name=source_id),
+        )
+
+    old = adapter("gen-old")
+    old.register(source("main", "rtsp://192.0.2.40/old-main"))
+    old.register(source("sub", "rtsp://192.0.2.40/old-sub"))
+    replacement = adapter("gen-new")
+    replacement.begin_start()
+    replacement.register(source("main", "rtsp://192.0.2.40/new-main"))
+    replacement.register(source("sub", "rtsp://192.0.2.40/new-sub"))
+    replacement.close()
+
+    assert registry.get("camera", source_id="external:camera-plugin:main").stream_uri.endswith(
+        "old-main"
+    )
+    assert registry.get("camera", source_id="external:camera-plugin:sub").stream_uri.endswith(
+        "old-sub"
+    )
+    old.close()
 
 
 @pytest.mark.asyncio

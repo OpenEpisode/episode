@@ -138,7 +138,11 @@ class _ExternalIngress:
         self._drain_handler_ids: tuple[str, ...] = ()
 
     def _ensure_active(self, *, mutating: bool, teardown: bool = False) -> None:
-        if self._closed or (self._stopping and mutating and not teardown):
+        owner_active = getattr(self._router, "owner_active", None)
+        displaced = callable(owner_active) and not owner_active(self._generation)
+        if self._closed or (self._stopping and mutating and not teardown) or (
+            displaced and mutating and not teardown
+        ):
             raise StaleGenerationError(
                 f"Plugin {self._plugin_id!r} runtime generation is no longer active"
             )
@@ -292,7 +296,8 @@ class _ExternalIngress:
         )
 
     def status(self, handler_id: str) -> Mapping[str, object] | None:
-        if self._closed:
+        owner_active = getattr(self._router, "owner_active", None)
+        if self._closed or (callable(owner_active) and not owner_active(self._generation)):
             raise StaleGenerationError(
                 f"Plugin {self._plugin_id!r} runtime generation is no longer active"
             )
@@ -374,7 +379,9 @@ class _ExternalMedia:
         self._closed = False
         self._stopping = False
         self._committed = True
-        self._previous_sources: dict[str, tuple[CameraMedia, object | None]] = {}
+        self._previous_sources: dict[
+            tuple[str, str], tuple[CameraMedia, object | None]
+        ] = {}
 
     def register(self, source: plugin_api.MediaSource) -> None:
         if self._closed or self._stopping:
@@ -387,6 +394,11 @@ class _ExternalMedia:
             )
         if self._registry is None:
             raise plugin_api.PluginConfigurationError("Runtime media registration is unavailable.")
+        displaced = getattr(self._registry, "owner_displaced", None)
+        if callable(displaced) and displaced(self._generation):
+            raise StaleGenerationError(
+                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
+            )
         source_name = f"external:{self._plugin_id}"
         public_info = source.video_source
         source_id = (
@@ -435,7 +447,7 @@ class _ExternalMedia:
             owner=self._generation,
         )
         if previous is not None and previous[1] is not self._generation:
-            self._previous_sources[source.device_id] = previous
+            self._previous_sources.setdefault((source.device_id, source_id), previous)
         self._registered.add(source.device_id)
 
     def commit(self) -> None:
@@ -458,15 +470,18 @@ class _ExternalMedia:
                 owner=self._generation,
             )
         self._registered.discard(device_id)
-        previous = self._previous_sources.pop(device_id, None)
-        if self._registry is not None and previous is not None and not self._committed:
-            self._registry.register(previous[0], owner=previous[1])
+        previous = [
+            self._previous_sources.pop(key)
+            for key in tuple(self._previous_sources)
+            if key[0] == device_id
+        ]
+        if self._registry is not None and not self._committed:
+            for source, owner in previous:
+                self._registry.register(source, owner=owner)
 
     def begin_shutdown(self) -> None:
         if not self._closed and not self._stopping:
             self._stopping = True
-            if self._registry is not None:
-                self._registry.retire_owner(self._generation)
 
     def close(self) -> None:
         # Idempotent and cancellation-safe: close performs no awaits.
@@ -490,9 +505,14 @@ class _ExternalMedia:
                     self._plugin_id,
                 )
                 continue
-            previous = self._previous_sources.pop(device_id, None)
-            if previous is not None and not self._committed:
-                self._registry.register(previous[0], owner=previous[1])
+            previous = [
+                self._previous_sources.pop(key)
+                for key in tuple(self._previous_sources)
+                if key[0] == device_id
+            ]
+            if not self._committed:
+                for source, owner in previous:
+                    self._registry.register(source, owner=owner)
 
 
 def _public_device(value: Mapping[str, object], plugin_id: str) -> plugin_api.DeviceConfig:

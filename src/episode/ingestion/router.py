@@ -103,6 +103,12 @@ class _HandlerEntry:
 
 
 @dataclass(frozen=True)
+class _RetiredHandler:
+    metrics: _HandlerMetrics
+    owner: object | None
+
+
+@dataclass(frozen=True)
 class DrainReport:
     """Outcome of one drain window: completions waited for, and cancellations."""
 
@@ -118,7 +124,7 @@ class IngressRouter:
         # Retired history per handler id, oldest generation first. A reload
         # re-registers the same deterministic id, so retiring must never
         # discard the previous generation's counters (EPI-7 AC #6).
-        self._retired: dict[str, list[_HandlerEntry]] = {}
+        self._retired: dict[str, list[_RetiredHandler]] = {}
         self._inflight: dict[str, set[tuple[asyncio.Task, _HandlerEntry]]] = {}
         self._drain_claimed: weakref.WeakSet[asyncio.Task] = weakref.WeakSet()
         self._durable_by_owner: dict[object, set[asyncio.Future[object]]] = {}
@@ -143,8 +149,20 @@ class IngressRouter:
         del self._entries[handler_id]
         entry.retired = True
         entry.metrics.retired_at = datetime.now(tz=timezone.utc)
-        self._retired.setdefault(handler_id, []).append(entry)
+        self._retired.setdefault(handler_id, []).append(
+            _RetiredHandler(entry.metrics, entry.registration.owner)
+        )
         self._trim_retired()
+
+    def owner_active(self, owner: object) -> bool:
+        """Return whether replacement has displaced any entry of ``owner``."""
+        for handler_id, history in self._retired.items():
+            if not any(item.owner is owner for item in history):
+                continue
+            current = self._entries.get(handler_id)
+            if current is not None and current.registration.owner is not owner:
+                return False
+        return True
 
     def fence(self, handler_ids: Iterable[str], *, owner: object) -> None:
         """Stop new dispatch admission for entries owned by ``owner``.
@@ -456,7 +474,7 @@ class IngressRouter:
                 self._cancel_pending(ids, owner=owner)
                 raise
             for task, entry in pending:
-                if task in done and task not in self._drain_claimed:
+                if task in done and not task.cancelled() and task not in self._drain_claimed:
                     self._drain_claimed.add(task)
                     entry.metrics.drained += 1
                     drained += 1
@@ -569,7 +587,7 @@ class IngressRouter:
             return None
         entry = history[-1]
         result = {"retired": True, **self._metrics_dict(entry.metrics)}
-        owner = entry.registration.owner
+        owner = entry.owner
         if owner is not None:
             result["generation"] = str(owner)
         return result

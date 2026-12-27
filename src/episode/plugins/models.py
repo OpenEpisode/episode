@@ -108,6 +108,8 @@ class PluginIngressRouter(Protocol):
 
     def handler_ids(self, *, owner: object) -> tuple[str, ...]: ...
 
+    def owner_active(self, owner: object) -> bool: ...
+
     async def drain(
         self,
         handler_ids: Iterable[str],
@@ -126,9 +128,9 @@ class PluginIngressRouter(Protocol):
 class PluginMediaRegistry(Protocol):
     """Narrow media discovery service exposed to plugins."""
 
-    def register(self, source: CameraMedia, *, owner: object | None = None) -> None: ...
-
-    def retire_owner(self, owner: object) -> None: ...
+    def register(
+        self, source: CameraMedia, *, owner: object | None = None
+    ) -> tuple[CameraMedia, object | None] | None: ...
 
     def get(self, device_id: str, *, source_id: str | None = None) -> CameraMedia | None: ...
 
