@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Awaitable, Mapping
+from collections.abc import Awaitable, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from enum import StrEnum
@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Callable, Literal, Protocol
 from episode.domain.models import Device, DeviceDiscoveryUpdate
 
 if TYPE_CHECKING:
-    from episode.ingestion.router import IngressHandlerRegistration
+    from episode.ingestion.router import DrainReport, IngressHandlerRegistration
     from episode.media.registry import CameraMedia
 
 
@@ -91,6 +91,8 @@ class RawPluginDelivery:
     source: str = ""
     media_type: str = "application/octet-stream"
     artifact_type: str = "plugin_notification"
+    # Process-local routing authority. Never copied into public or durable metadata.
+    generation: object | None = None
 
 
 RawPluginDeliverySink = Callable[[RawPluginDelivery], Awaitable[None]]
@@ -102,7 +104,25 @@ class PluginIngressRouter(Protocol):
 
     def register(self, registration: IngressHandlerRegistration) -> None: ...
 
-    def unregister(self, handler_id: str) -> None: ...
+    def unregister(self, handler_id: str, *, owner: object | None = None) -> None: ...
+
+    def fence(self, handler_ids: Iterable[str], *, owner: object) -> None: ...
+
+    def handler_ids(self, *, owner: object) -> tuple[str, ...]: ...
+
+    def owner_active(self, owner: object, handler_ids: Iterable[str] = ()) -> bool: ...
+
+    async def drain(
+        self,
+        handler_ids: Iterable[str],
+        timeout: float,
+        *,
+        owner: object | None = None,
+    ) -> DrainReport: ...
+
+    def cancel(self, handler_ids: Iterable[str], *, owner: object) -> int: ...
+
+    async def wait_for_owner(self, owner: object, deadline: float | None = None) -> bool: ...
 
     def status(self, handler_id: str) -> Mapping[str, object] | None: ...
 
@@ -110,11 +130,17 @@ class PluginIngressRouter(Protocol):
 class PluginMediaRegistry(Protocol):
     """Narrow media discovery service exposed to plugins."""
 
-    def register(self, source: CameraMedia) -> None: ...
+    def register(
+        self, source: CameraMedia, *, owner: object | None = None
+    ) -> tuple[CameraMedia, object | None] | None: ...
+
+    def owner_active(self, owner: object, source_keys: Iterable[tuple[str, str]] = ()) -> bool: ...
 
     def get(self, device_id: str, *, source_id: str | None = None) -> CameraMedia | None: ...
 
-    def unregister(self, device_id: str, *, source: str | None = None) -> None: ...
+    def unregister(
+        self, device_id: str, *, source: str | None = None, owner: object = ...
+    ) -> None: ...
 
 
 @dataclass(frozen=True)

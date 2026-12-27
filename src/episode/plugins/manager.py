@@ -57,12 +57,18 @@ async def _cancel_task(task: asyncio.Task, timeout: float) -> None:
         task.add_done_callback(_consume_task_result)
 
 
-async def _bounded(operation: Awaitable[None], timeout: float) -> None:
+async def _bounded(
+    operation: Awaitable[None], timeout: float, *, deadline: float | None = None
+) -> None:
     """Bound lifecycle waits without confusing a plugin's own TimeoutError."""
     task = asyncio.ensure_future(operation)
+    if deadline is not None:
+        timeout = max(0.0, deadline - asyncio.get_running_loop().time())
     try:
         done, _ = await asyncio.wait({task}, timeout=timeout)
     except asyncio.CancelledError:
+        if deadline is not None:
+            timeout = max(0.0, deadline - asyncio.get_running_loop().time())
         await _cancel_task(task, timeout)
         raise
     if task in done:
@@ -71,7 +77,8 @@ async def _bounded(operation: Awaitable[None], timeout: float) -> None:
         except asyncio.CancelledError as error:
             raise _PluginOperationCancelledError from error
         return
-    await _cancel_task(task, timeout)
+    # Shutdown already reserved time for cancellation inside this deadline.
+    await _cancel_task(task, 0.0 if deadline is not None else timeout)
     raise _PluginLifecycleTimeoutError
 
 
@@ -118,6 +125,7 @@ class PluginManager:
         self._statuses: dict[str, PluginStatus] = {}
         self._inventory_snapshots: dict[str, object] = {}
         self._pending_reconcile_ids: set[str] = set()
+        self._unsafe_shutdown_ids: set[str] = set()
         self.configure(registrations, context)
 
     def configure(
@@ -310,6 +318,9 @@ class PluginManager:
                 registration.unavailable_error,
             )
             return
+        if registration.id in self._unsafe_shutdown_ids:
+            self._statuses[registration.id] = self._unsafe_status(registration)
+            return
         logger.info("Starting configured plugin %s", registration.id)
         plugin: ManagedPlugin | None = None
         try:
@@ -383,19 +394,46 @@ class PluginManager:
         registration: PluginRegistration,
         plugin: ManagedPlugin,
     ) -> None:
+        deadline = asyncio.get_running_loop().time() + self._shutdown_timeout
+        setter = getattr(plugin, "set_shutdown_budget", None)
+        unconfirmed = False
         try:
-            await _bounded(plugin.stop(), self._shutdown_timeout)
+            if callable(setter):
+                setter(deadline, min(2.0, self._shutdown_timeout * 0.2))
+            await _bounded(plugin.stop(), self._shutdown_timeout, deadline=deadline)
         except _PluginLifecycleTimeoutError:
+            unconfirmed = True
             logger.warning(
                 "Plugin %s shutdown timed out after %ss",
                 registration.id,
                 f"{self._shutdown_timeout:g}",
             )
         except asyncio.CancelledError:
+            unconfirmed = True
             logger.warning("Plugin %s was cancelled during shutdown", registration.id)
             raise
         except Exception:
             logger.exception("Plugin %s failed during shutdown", registration.id)
+        finally:
+            # Even a cancelled reconcile can be retried immediately. Retain the
+            # guard when unwinding any shutdown path, including partial starts.
+            if (unconfirmed and callable(setter)) or getattr(plugin, "shutdown_degraded", False):
+                self._unsafe_shutdown_ids.add(registration.id)
+                self._statuses[registration.id] = self._unsafe_status(registration)
+
+    @staticmethod
+    def _unsafe_status(registration: PluginRegistration) -> PluginStatus:
+        return PluginStatus(
+            id=registration.id,
+            name=registration.name,
+            kind=registration.kind,
+            state=PluginState.FAILED,
+            version=registration.installed_version,
+            error=(
+                "Plugin replacement is blocked because shutdown could not confirm cleanup. "
+                "Restart Episode after recovery."
+            ),
+        )
 
     @staticmethod
     def _inventory_changed(
@@ -508,17 +546,9 @@ class PluginManager:
         if plugin is None:
             return
         try:
-            await _bounded(plugin.stop(), self._shutdown_timeout)
-        except _PluginLifecycleTimeoutError:
-            logger.warning(
-                "Plugin %s cleanup timed out after %ss",
-                registration.id,
-                f"{self._shutdown_timeout:g}",
-            )
+            await self._stop_plugin(registration, plugin)
         except asyncio.CancelledError:
             logger.warning("Plugin %s cleanup was cancelled", registration.id)
-        except Exception:
-            logger.exception("Plugin %s failed while cleaning up startup", registration.id)
 
     async def stop(self) -> None:
         plugins = list(reversed(self._plugins))
@@ -527,18 +557,9 @@ class PluginManager:
         cancellation: asyncio.CancelledError | None = None
         for registration, plugin in plugins:
             try:
-                await _bounded(plugin.stop(), self._shutdown_timeout)
-            except _PluginLifecycleTimeoutError:
-                logger.warning(
-                    "Plugin %s shutdown timed out after %ss",
-                    registration.id,
-                    f"{self._shutdown_timeout:g}",
-                )
+                await self._stop_plugin(registration, plugin)
             except asyncio.CancelledError as error:
                 cancellation = cancellation or error
-                logger.warning("Plugin %s was cancelled during shutdown", registration.id)
-            except Exception:
-                logger.exception("Plugin %s failed during shutdown", registration.id)
         if cancellation:
             raise cancellation
 

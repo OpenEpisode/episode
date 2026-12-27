@@ -11,7 +11,12 @@ from typing import Any
 from episode.domain.models import Event, Evidence, IngestionReceipt, RawArtifact, ReceiptStatus
 from episode.engine.engine import CanonicalEventResult, DeviceNeedsSetupError, EpisodeEngine
 from episode.ingestion.models import FileIngressDelivery, IngressDelivery, StoredIngressEnvelope
-from episode.ingestion.router import IngressDispatchResult, IngressRouter
+from episode.ingestion.router import (
+    IngressAdmission,
+    IngressDispatchCancelled,
+    IngressDispatchResult,
+    IngressRouter,
+)
 from episode.storage.files import describe_artifact, move_received_file, save_bytes
 from episode.storage.repository import Repository
 
@@ -67,6 +72,9 @@ class IngestionService:
         if len(delivery.payload) > self._max_payload_bytes:
             raise ValueError("Ingress delivery exceeds the configured safety limit")
 
+        admissions = (
+            self._router.admissions(delivery.generation) if delivery.generation is not None else ()
+        )
         transport = _safe_component(delivery.transport, "unknown")
         source = _safe_component(delivery.source, "delivery")
         path = await asyncio.to_thread(
@@ -97,9 +105,7 @@ class IngestionService:
             },
         )
 
-        # This durable boundary always completes before a handler sees the payload.
-        artifact, receipt = await self._repository.persist_delivery(artifact, receipt)
-        return await self._interpret(delivery, artifact, receipt, delivery.payload)
+        return await self._persist_and_dispatch(delivery, artifact, receipt, admissions)
 
     async def accept_file(self, delivery: FileIngressDelivery) -> IngestionOutcome:
         """Preserve an uploaded file before exposing its bytes to plugin handlers."""
@@ -137,12 +143,7 @@ class IngestionService:
                 **dict(delivery.metadata),
             },
         )
-        artifact, receipt = await self._repository.persist_delivery(artifact, receipt)
-
-        # Reading happens after persistence: handler code can never observe an
-        # upload that has not crossed the raw evidence durability boundary.
-        payload = await asyncio.to_thread(Path(path).read_bytes)
-        return await self._interpret(delivery, artifact, receipt, payload)
+        return await self._persist_and_dispatch(delivery, artifact, receipt)
 
     @staticmethod
     def _validate_identity(source: str, transport: str) -> None:
@@ -151,14 +152,78 @@ class IngestionService:
         if not transport:
             raise ValueError("Ingress delivery transport is required")
 
-    async def _interpret(
+    @staticmethod
+    async def _settle[T](task: asyncio.Task[T]) -> tuple[T, bool]:
+        """Do not interrupt a durable commit. Return any deferred cancellation."""
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        return task.result(), cancelled
+
+    async def _persist_and_dispatch(
         self,
         delivery: IngressDelivery | FileIngressDelivery,
         artifact: RawArtifact,
         receipt: IngestionReceipt,
-        payload: bytes,
+        admissions: tuple[IngressAdmission, ...] = (),
     ) -> IngestionOutcome:
-        envelope = StoredIngressEnvelope(
+        generation = delivery.generation if isinstance(delivery, IngressDelivery) else None
+        completion = asyncio.get_running_loop().create_future()
+        if generation is not None:
+            self._router.track_completion(generation, completion)
+        persisted = False
+        try:
+            # The raw commit may already have reached SQLite when the producer
+            # is cancelled. Always obtain its identity and record the outcome.
+            (artifact, receipt), cancelled = await self._settle(
+                asyncio.create_task(self._repository.persist_delivery(artifact, receipt))
+            )
+            dispatches = ()
+            if not cancelled:
+                try:
+                    payload = (
+                        delivery.payload
+                        if isinstance(delivery, IngressDelivery)
+                        else await asyncio.to_thread(Path(artifact.file_path).read_bytes)
+                    )
+                    envelope = self._envelope(delivery, artifact, receipt, payload)
+                    dispatches = await self._router.dispatch(
+                        envelope,
+                        completion=completion,
+                        generation=generation,
+                        admissions=admissions,
+                    )
+                except IngressDispatchCancelled as error:
+                    dispatches = error.results
+                    cancelled = True
+                except asyncio.CancelledError:
+                    cancelled = True
+
+            # Once handlers settle, device resolution, canonicalization and
+            # the terminal Receipt write must finish together.
+            outcome, interrupted = await self._settle(
+                asyncio.create_task(
+                    self._finish_delivery(delivery, artifact, receipt, dispatches, cancelled)
+                )
+            )
+            persisted = True
+        finally:
+            completion.set_result(persisted)
+        if cancelled or interrupted:
+            raise asyncio.CancelledError
+        return outcome
+
+    @staticmethod
+    def _envelope(
+        delivery: IngressDelivery | FileIngressDelivery,
+        artifact: RawArtifact,
+        receipt: IngestionReceipt,
+        payload: bytes,
+    ) -> StoredIngressEnvelope:
+        return StoredIngressEnvelope(
             receipt_id=receipt.id,
             artifact_id=artifact.id,
             source=delivery.source,
@@ -174,7 +239,15 @@ class IngestionService:
             original_filename=delivery.original_filename,
             metadata=delivery.metadata,
         )
-        dispatches = await self._router.dispatch(envelope)
+
+    async def _finish_delivery(
+        self,
+        delivery: IngressDelivery | FileIngressDelivery,
+        artifact: RawArtifact,
+        receipt: IngestionReceipt,
+        dispatches: tuple[IngressDispatchResult, ...],
+        cancelled: bool,
+    ) -> IngestionOutcome:
         claims = [
             dispatch
             for dispatch in dispatches
@@ -200,12 +273,10 @@ class IngestionService:
         dispatch_failed = any(
             dispatch.state in {"failed", "timed_out", "malformed"} for dispatch in dispatches
         )
-        claimed = claims[0] if len(claims) == 1 and not dispatch_failed else None
+        claimed = claims[0] if len(claims) == 1 and not dispatch_failed and not cancelled else None
         handler_result = claimed.result if claimed else None
         status = handler_result.status if handler_result else receipt.status
-        if len(claims) > 1:
-            status = ReceiptStatus.REJECTED
-        elif dispatch_failed:
+        if cancelled or len(claims) > 1 or dispatch_failed:
             status = ReceiptStatus.REJECTED
         if handler_result:
             diagnostic_metadata.update(dict(handler_result.metadata))
@@ -217,6 +288,10 @@ class IngestionService:
             diagnostic_metadata["reason"] = "multiple_ingress_handlers_claimed_delivery"
         elif dispatch_failed:
             diagnostic_metadata["reason"] = "ingress_handler_failed"
+        elif cancelled:
+            diagnostic_metadata["reason"] = (
+                "ingress_handler_cancelled" if dispatches else "ingress_cancelled_before_dispatch"
+            )
 
         canonical = None
         evidence = None

@@ -2,7 +2,7 @@ import json
 
 import pytest
 
-from episode.config import EpisodeConfig, load_config
+from episode.config import EpisodeConfig, ExternalPluginConfig, load_config
 
 
 def test_all_event_snapshot_action_is_disabled_by_default():
@@ -44,6 +44,24 @@ def test_recording_fragment_duration_can_be_configured():
 def test_recording_fragment_duration_must_be_bounded():
     with pytest.raises(ValueError, match="fragment_seconds must be between 1 and 30"):
         EpisodeConfig(actions={"recording": {"fragment_seconds": 0}})
+
+
+def test_plugin_drain_timeout_defaults_to_five_seconds():
+    config = EpisodeConfig(plugins=[{"id": "acme-tripwire"}])
+
+    assert config.plugins[0].drain_timeout == 5.0
+
+
+def test_plugin_drain_timeout_can_be_configured():
+    config = EpisodeConfig(plugins=[{"id": "acme-tripwire", "drain_timeout": 0.25}])
+
+    assert config.plugins[0].drain_timeout == 0.25
+
+
+@pytest.mark.parametrize("value", [0, -1, "5", True, 301])
+def test_plugin_drain_timeout_must_be_a_bounded_positive_number(value):
+    with pytest.raises(ValueError, match="drain_timeout"):
+        ExternalPluginConfig(id="acme-tripwire", drain_timeout=value)
 
 
 def test_obsolete_inventory_configuration_is_rejected(tmp_path):

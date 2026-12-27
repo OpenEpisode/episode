@@ -21,6 +21,7 @@ class RawPluginDeliveryStore:
     async def __call__(self, delivery: RawPluginDelivery) -> None:
         await self._ingestion.accept(
             IngressDelivery(
+                generation=delivery.generation,
                 source=delivery.source or f"plugin:{delivery.plugin_id}",
                 transport="plugin",
                 received_at=delivery.received_at,
