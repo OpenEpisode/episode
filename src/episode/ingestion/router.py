@@ -173,6 +173,14 @@ class IngressRouter:
             if entry is not None and entry.registration.owner is owner:
                 entry.accepting = False
 
+    def admitted_ids(self, owner: object) -> tuple[str, ...]:
+        """Capture live registrations in dispatch order before raw persistence."""
+        return tuple(
+            handler_id
+            for handler_id, entry in self._entries.items()
+            if entry.registration.owner is owner and entry.accepting
+        )
+
     def handler_ids(self, *, owner: object) -> tuple[str, ...]:
         """Return current and in-flight handler ids owned by a generation."""
         ids = {
@@ -198,16 +206,37 @@ class IngressRouter:
             if not self._retired[oldest_id]:
                 del self._retired[oldest_id]
 
+    def track_completion(self, owner: object, completion: asyncio.Future[object]) -> None:
+        tracked = self._durable_by_owner.setdefault(owner, set())
+        if completion not in tracked:
+            tracked.add(completion)
+            completion.add_done_callback(lambda future: self._untrack_durable(owner, future))
+
     async def dispatch(
         self,
         envelope: StoredIngressEnvelope,
         *,
         completion: asyncio.Future[object] | None = None,
+        generation: object | None = None,
+        admitted_ids: tuple[str, ...] = (),
     ) -> tuple[IngressDispatchResult, ...]:
         # Snapshot registrations before any await so concurrent
         # unregister/reload cannot mutate the dict mid-iteration or orphan a
         # metrics lookup (EPI-7 AC #2).
         entries = tuple(self._entries.values())
+        if generation is not None:
+            # Raw persistence can span a reload. Never let a replacement
+            # generation interpret an earlier generation's submission.
+            owned = [self._entries.get(handler_id) for handler_id in admitted_ids]
+            if any(
+                entry is None or not entry.accepting or entry.registration.owner is not generation
+                for entry in owned
+            ):
+                return tuple(
+                    IngressDispatchResult(handler_id=handler_id, state="stale")
+                    for handler_id in admitted_ids
+                )
+            entries = tuple(entry for entry in owned if entry is not None)
         matched: list[_HandlerEntry] = []
         results: list[IngressDispatchResult] = []
         for entry in entries:
@@ -238,10 +267,7 @@ class IngressRouter:
             for entry in matched:
                 owner = entry.registration.owner
                 if owner is not None:
-                    self._durable_by_owner.setdefault(owner, set()).add(completion)
-                    completion.add_done_callback(
-                        lambda future, owner=owner: self._untrack_durable(owner, future)
-                    )
+                    self.track_completion(owner, completion)
 
         invoked: list[tuple[_HandlerEntry, asyncio.Task]] = []
         for entry in matched:

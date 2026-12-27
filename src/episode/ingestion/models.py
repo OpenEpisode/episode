@@ -25,6 +25,8 @@ class IngressDelivery:
     area_id: str = ""
     original_filename: str | None = None
     metadata: Mapping[str, object] = field(default_factory=dict)
+    # Process-local routing authority. Never copied into public or durable metadata.
+    generation: object | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "payload", bytes(self.payload))

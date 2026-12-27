@@ -5,12 +5,19 @@ import gc
 import weakref
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 from test_external_plugins import _lifecycle_manager, _plugin_source
 from test_ingestion import _pipeline, _router_envelope, _wait_for
 
-from episode.ingestion.models import EventObservation, IngressDelivery, IngressHandlerResult
+from episode.domain.models import ReceiptStatus
+from episode.ingestion.models import (
+    EventObservation,
+    FileIngressDelivery,
+    IngressDelivery,
+    IngressHandlerResult,
+)
 from episode.ingestion.router import IngressHandlerRegistration, IngressRouter
 from episode.plugins.deliveries import RawPluginDeliveryStore
 from episode.plugins.manager import PluginManager
@@ -164,3 +171,48 @@ async def test_retired_diagnostics_release_plugin_callbacks(tmp_path):
     gc.collect()
     assert instance() is None
     assert router.retired_status("external:history:events")["queued"] == 0
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_preserved_upload_read_records_terminal_outcome(
+    tmp_path, monkeypatch
+):
+    _, repository, engine, _, ingestion = await _pipeline(tmp_path)
+    upload = tmp_path / "synthetic.bin"
+    upload.write_bytes(b"synthetic upload")
+    reading = asyncio.Event()
+    to_thread = asyncio.to_thread
+
+    async def pause_read(func, *args, **kwargs):
+        if getattr(func, "__name__", "") == "read_bytes":
+            reading.set()
+            await asyncio.Event().wait()
+        return await to_thread(func, *args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "to_thread", pause_read)
+    task = asyncio.create_task(
+        ingestion.accept_file(
+            FileIngressDelivery(
+                source="test:ftp",
+                transport="ftp",
+                received_at=datetime.now(timezone.utc),
+                file_path=upload,
+            )
+        )
+    )
+    try:
+        await asyncio.wait_for(reading.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        (receipt,) = await repository.list_ingestion_receipts()
+        assert receipt.status == ReceiptStatus.REJECTED
+        assert receipt.metadata["reason"] == "ingress_cancelled_before_dispatch"
+        assert receipt.metadata["ingress_handlers"] == []
+        artifact = await repository.get_raw_artifact(receipt.artifact_id)
+        assert Path(artifact.file_path).read_bytes() == b"synthetic upload"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await engine.stop()
+        await repository.close()

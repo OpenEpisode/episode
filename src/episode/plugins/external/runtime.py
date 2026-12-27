@@ -281,6 +281,7 @@ class _ExternalIngress:
             )
         await self._sink(
             RawPluginDelivery(
+                generation=self._generation,
                 plugin_id=self._plugin_id,
                 device_id=device.id,
                 area_id=device.area_id,
@@ -570,6 +571,7 @@ class ExternalManagedPlugin(ManagedPlugin):
             manifest.id, manifest.kind, context, devices, generation=self._generation
         )
         self._media = _ExternalMedia(manifest.id, context, devices, generation=self._generation)
+        self._media.begin_start()
         try:
             factory, module_name = _load_entrypoint(manifest, generation=self._generation)
             self._module_name = module_name
@@ -628,7 +630,6 @@ class ExternalManagedPlugin(ManagedPlugin):
 
     async def start(self) -> None:
         try:
-            self._media.begin_start()
             await self._plugin.start()
             self._media.commit()
         except BaseException as error:
@@ -642,6 +643,10 @@ class ExternalManagedPlugin(ManagedPlugin):
 
     def set_shutdown_budget(self, deadline: float, cleanup_reserve: float) -> None:
         """Set the manager-wide deadline used by the next stop operation."""
+        # Setting the budget and fencing admissions must be one synchronous
+        # operation, before the manager schedules the asynchronous stop.
+        self._ingress.begin_shutdown()
+        self._media.begin_shutdown()
         self._shutdown_deadline = deadline
         self._shutdown_cleanup_reserve = max(0.0, cleanup_reserve)
 
@@ -674,14 +679,20 @@ class ExternalManagedPlugin(ManagedPlugin):
                     hook_budget = max(0.0, remaining - self._shutdown_cleanup_reserve)
                     if hook_budget <= 0:
                         stop_operation.close()
+                        self._shutdown_degraded = True
                     else:
                         await asyncio.wait_for(stop_operation, timeout=hook_budget)
             except SystemExit as error:
+                self._shutdown_degraded = True
                 raise RuntimeError("Plugin attempted to terminate the Episode process") from error
             except TimeoutError:
+                self._shutdown_degraded = True
                 logger.warning(
                     "Plugin %s stop hook exceeded its shutdown budget", self._manifest.id
                 )
+            except BaseException:
+                self._shutdown_degraded = True
+                raise
         finally:
             await self._drain_and_release()
 

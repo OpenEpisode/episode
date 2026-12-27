@@ -267,12 +267,11 @@ Stopping or replacing a plugin follows one ordered sequence:
    5, at most 300). Episode reserves the final 20% of the manager budget, up to
    2 seconds, for cancellation, durable terminal outcomes and mandatory
    cleanup. No fresh drain window starts after the deadline. Every durably
-   accepted delivery therefore reaches one bounded outcome: completed, drained,
-   or cancelled.
+   accepted delivery receives a completed, drained, stale or cancelled outcome.
 3. Only then are the generation's registrations, media sources, and imported
-   modules released. If mandatory cleanup cannot be confirmed before the
-   deadline, Episode reports degraded shutdown and must not start an unsafe
-   replacement generation.
+   modules released. If the stop hook times out or mandatory cleanup cannot
+   be confirmed before the deadline, Episode reports degraded shutdown and
+   blocks unsafe replacement.
 
 Fencing guarantees:
 
@@ -282,6 +281,11 @@ Fencing guarantees:
 - Removal is owner-scoped: a delayed cleanup from an old generation can never
   remove a replacement generation's registrations or media, even though the
   deterministic handler and media identifiers are reused.
+- Media registrations are staged from factory entry until startup succeeds.
+- Plugin submissions retain their generation while the raw delivery is being
+  stored. A replacement cannot claim those bytes. Cancellation during a
+  committed upload read leaves the artifact intact and the Receipt rejected
+  with a reason.
 - A handler completion that arrives after its handler was unregistered is
   recorded as a stale outcome and its result is never applied.
 - Queue, drain, cancel, reject, and stale counters stay explainable through

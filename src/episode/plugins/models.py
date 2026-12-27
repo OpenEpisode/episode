@@ -91,6 +91,8 @@ class RawPluginDelivery:
     source: str = ""
     media_type: str = "application/octet-stream"
     artifact_type: str = "plugin_notification"
+    # Process-local routing authority. Never copied into public or durable metadata.
+    generation: object | None = None
 
 
 RawPluginDeliverySink = Callable[[RawPluginDelivery], Awaitable[None]]
