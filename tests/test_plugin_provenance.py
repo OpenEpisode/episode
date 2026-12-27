@@ -94,6 +94,10 @@ class _FakeRouter:
     def register(self, registration) -> None:
         self.registrations.append(registration)
 
+    def owner_active(self, owner, handler_ids) -> bool:
+        owned = {r.id for r in self.registrations if r.owner is owner}
+        return owned.issuperset(handler_ids)
+
     def unregister(self, handler_id) -> None:
         self.registrations = [r for r in self.registrations if r.id != handler_id]
 
