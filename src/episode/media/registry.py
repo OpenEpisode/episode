@@ -208,14 +208,7 @@ class MediaRegistry:
         owners = self._owners.setdefault(source.device_id, {})
         existing_owner = owners.get(descriptor.id)
         previous = None
-        if (
-            descriptor.id in sources
-            and owner is not None
-            and existing_owner is not None
-            and existing_owner is not owner
-        ):
-            previous = (sources[descriptor.id], existing_owner)
-        elif descriptor.id in sources and existing_owner is not owner:
+        if descriptor.id in sources and existing_owner is not owner:
             previous = (sources[descriptor.id], existing_owner)
         if descriptor.id not in sources and len(sources) >= MAX_VIDEO_SOURCES_PER_DEVICE:
             raise ValueError("Device has reached the video source registration limit")

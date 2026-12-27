@@ -1017,6 +1017,12 @@ def test_same_id_replacement_survives_delayed_old_generation_cleanup(tmp_path):
     assert retired is not None
     assert retired["generation"] == "gen-old"
 
+    with pytest.raises(StaleGenerationError):
+        old.unregister("h")
+    with pytest.raises(StaleGenerationError):
+        old.status("h")
+    with pytest.raises(StaleGenerationError):
+        old.register(registration)
     old.close()  # delayed cleanup: must not touch the new generation
     assert router.status("external:replaced:h") is not None
 
@@ -1057,7 +1063,11 @@ def test_delayed_media_cleanup_cannot_remove_new_generation_sources(tmp_path):
     assert current is not None and current.stream_uri.endswith("/new")
 
     with pytest.raises(StaleGenerationError):
-        old.register(plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.40/late"))
+        old.unregister("camera")
+    with pytest.raises(StaleGenerationError):
+        old.register(
+            plugin_api.MediaSource(device_id="camera", stream_uri="rtsp://192.0.2.40/late")
+        )
 
     old.close()
     assert registry.get("camera").stream_uri.endswith("/new")
@@ -1096,6 +1106,9 @@ def test_failed_two_profile_media_replacement_restores_each_source(tmp_path):
     replacement.begin_start()
     replacement.register(source("main", "rtsp://192.0.2.40/new-main"))
     replacement.register(source("sub", "rtsp://192.0.2.40/new-sub"))
+    assert registry.get("camera", source_id="external:camera-plugin:main").stream_uri.endswith(
+        "old-main"
+    )
     replacement.close()
 
     assert registry.get("camera", source_id="external:camera-plugin:main").stream_uri.endswith(
@@ -1654,13 +1667,15 @@ async def test_manager_cleanup_reserve_waits_for_durable_receipt(tmp_path):
     try:
         await asyncio.wait_for(plugin.entered.wait(), 1)
         await manager.stop()
-        assert writes == [[
-            {
-                "id": "external:durable-reserve:events",
-                "state": "cancelled",
-                "error": "Handler dispatch was cancelled.",
-            }
-        ]]
+        assert writes == [
+            [
+                {
+                    "id": "external:durable-reserve:events",
+                    "state": "cancelled",
+                    "error": "Handler dispatch was cancelled.",
+                }
+            ]
+        ]
         assert job.done()
     finally:
         plugin.release.set()

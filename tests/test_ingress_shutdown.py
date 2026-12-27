@@ -1,15 +1,17 @@
 """Cancellation at the boundary between plugin dispatch and durable outcomes."""
 
 import asyncio
+import gc
+import weakref
 from dataclasses import replace
 from datetime import datetime, timezone
 
 import pytest
 from test_external_plugins import _lifecycle_manager, _plugin_source
-from test_ingestion import _pipeline, _wait_for
+from test_ingestion import _pipeline, _router_envelope, _wait_for
 
 from episode.ingestion.models import EventObservation, IngressDelivery, IngressHandlerResult
-from episode.ingestion.router import IngressHandlerRegistration
+from episode.ingestion.router import IngressHandlerRegistration, IngressRouter
 from episode.plugins.deliveries import RawPluginDeliveryStore
 from episode.plugins.manager import PluginManager
 
@@ -126,3 +128,39 @@ async def test_cancelled_reconcile_cannot_replace_before_receipt_settles(tmp_pat
         await manager.stop()
         await engine.stop()
         await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_caller_cancellation_during_drain_is_counted_once():
+    router = IngressRouter()
+    entered = asyncio.Event()
+
+    async def blocked(_envelope):
+        entered.set()
+        await asyncio.Event().wait()
+
+    router.register(IngressHandlerRegistration("camera", blocked, lambda _: True))
+    dispatch = asyncio.create_task(router.dispatch(_router_envelope()))
+    await asyncio.wait_for(entered.wait(), 2)
+    drain = asyncio.create_task(router.drain(["camera"], 1))
+    await asyncio.sleep(0)
+    dispatch.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await dispatch
+    assert (await drain).drained == 0
+    router.unregister("camera")
+    metrics = router.retired_status("camera")
+    assert metrics["queued"] == metrics["cancelled"] == 1
+    assert metrics["drained"] == 0
+
+
+@pytest.mark.asyncio
+async def test_retired_diagnostics_release_plugin_callbacks(tmp_path):
+    manager, router, _, _ = _lifecycle_manager(tmp_path, "history", _plugin_source())
+    await manager.start()
+    instance = weakref.ref(manager._plugins[0][1]._plugin)
+    await manager.stop()
+    await asyncio.sleep(0)
+    gc.collect()
+    assert instance() is None
+    assert router.retired_status("external:history:events")["queued"] == 0

@@ -279,7 +279,7 @@ class IngressRouter:
                     if not task.cancelling():
                         entry.metrics.cancelled += 1
                     task.cancel()
-            settled = asyncio.ensure_future(asyncio.gather(*tasks, return_exceptions=True))
+            settled = asyncio.gather(*tasks, return_exceptions=True)
             while not settled.done():
                 try:
                     await asyncio.shield(settled)
@@ -477,6 +477,14 @@ class IngressRouter:
                 self._durable_by_owner.pop(owner, None)
                 return False
             pending = {future for future in tracked if not future.done()}
+            # Direct router dispatch has no Receipt completion future. Its
+            # cancelled handlers must still settle within the cleanup reserve.
+            pending.update(
+                task
+                for entries in self._inflight.values()
+                for task, entry in entries
+                if entry.registration.owner is owner and not task.done()
+            )
             if not pending:
                 self._durable_by_owner.pop(owner, None)
                 return True
@@ -513,8 +521,7 @@ class IngressRouter:
             if not task.cancelling()
         ]
         for task, entry in pending:
-            if not task.cancelling():
-                entry.metrics.cancelled += 1
+            entry.metrics.cancelled += 1
             task.cancel()
         return len(pending)
 

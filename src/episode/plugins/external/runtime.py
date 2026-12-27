@@ -41,10 +41,8 @@ logger = logging.getLogger(__name__)
 def _purge_generation_modules(module_name: str | None) -> None:
     """Remove one generation's entrypoint module and its helper submodules.
 
-    Plugin code is loaded under a deterministic module name, so leaving a
-    generation's modules behind would let a later generation's package import
-    reuse stale submodule code. Purging on every failure path and on stop
-    guarantees a reload executes fresh code.
+    Each load has its own namespace. Purge only that namespace on failure
+    or stop so overlapping generations keep their own package helpers.
     """
     if not module_name:
         return
@@ -137,20 +135,18 @@ class _ExternalIngress:
         self._closed = False
         self._drain_handler_ids: tuple[str, ...] = ()
 
-    def _ensure_active(self, *, mutating: bool, teardown: bool = False) -> None:
-        owner_active = getattr(self._router, "owner_active", None)
-        displaced = callable(owner_active) and not owner_active(
-            self._generation, self._handlers.values()
-        )
-        if self._closed or (self._stopping and mutating and not teardown) or (
-            displaced and mutating and not teardown
+    def _ensure_active(self, *, teardown: bool = False) -> None:
+        if (
+            self._closed
+            or (self._stopping and not teardown)
+            or not self._router.owner_active(self._generation, self._handlers.values())
         ):
             raise StaleGenerationError(
                 f"Plugin {self._plugin_id!r} runtime generation is no longer active"
             )
 
     def register(self, registration: plugin_api.HandlerRegistration) -> None:
-        self._ensure_active(mutating=True)
+        self._ensure_active()
         if registration.id in self._handlers:
             raise ValueError(f"Handler {registration.id!r} is already registered")
         internal_id = f"external:{self._plugin_id}:{registration.id}"
@@ -269,7 +265,7 @@ class _ExternalIngress:
         self._handlers[registration.id] = internal_id
 
     def unregister(self, handler_id: str) -> None:
-        self._ensure_active(mutating=True, teardown=True)
+        self._ensure_active(teardown=True)
         internal_id = self._handlers.pop(handler_id, None)
         if internal_id:
             self._router.unregister(internal_id, owner=self._generation)
@@ -277,7 +273,7 @@ class _ExternalIngress:
     async def submit(self, delivery: plugin_api.RawDelivery) -> None:
         # Stop accepting: once the generation is draining or closed, late
         # deliveries are fenced instead of entering the raw-first pipeline.
-        self._ensure_active(mutating=True)
+        self._ensure_active()
         device = self._devices.get(delivery.device_id)
         if device is None:
             raise ValueError(
@@ -298,16 +294,8 @@ class _ExternalIngress:
         )
 
     def status(self, handler_id: str) -> Mapping[str, object] | None:
-        owner_active = getattr(self._router, "owner_active", None)
+        self._ensure_active(teardown=True)
         internal_id = self._handlers.get(handler_id)
-        if self._closed or (
-            callable(owner_active)
-            and internal_id is not None
-            and not owner_active(self._generation, (internal_id,))
-        ):
-            raise StaleGenerationError(
-                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
-            )
         return self._router.status(internal_id) if internal_id else None
 
     def begin_shutdown(self) -> None:
@@ -336,10 +324,7 @@ class _ExternalIngress:
         return await self._router.drain(internal_ids, timeout, owner=self._generation)
 
     async def wait_for_durable_outcomes(self, deadline: float | None = None) -> bool:
-        waiter = getattr(self._router, "wait_for_owner", None)
-        if not callable(waiter):
-            return True
-        return await waiter(self._generation, deadline)
+        return await self._router.wait_for_owner(self._generation, deadline)
 
     def close(self) -> None:
         # Idempotent and cancellation-safe: close performs no awaits, so an
@@ -376,7 +361,6 @@ class _ExternalMedia:
         self._plugin_id = plugin_id
         self._registry = context.media_registry
         self._device_ids = {device.id for device in devices}
-        self._registered: set[str] = set()
         self._registered_sources: set[tuple[str, str]] = set()
         # Shared with the ingress adapter: one token per runtime start.
         # Media registrations are recorded under this owner so a delayed
@@ -385,10 +369,16 @@ class _ExternalMedia:
         self._generation = generation or uuid.uuid4().hex
         self._closed = False
         self._stopping = False
-        self._committed = True
-        self._previous_sources: dict[
-            tuple[str, str], tuple[CameraMedia, object | None]
-        ] = {}
+        self._pending: dict[tuple[str, str], CameraMedia] | None = None
+
+    def _check_owner(self) -> None:
+        if self._closed or (
+            self._registry is not None
+            and not self._registry.owner_active(self._generation, self._registered_sources)
+        ):
+            raise StaleGenerationError(
+                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
+            )
 
     def register(self, source: plugin_api.MediaSource) -> None:
         if self._closed or self._stopping:
@@ -401,13 +391,7 @@ class _ExternalMedia:
             )
         if self._registry is None:
             raise plugin_api.PluginConfigurationError("Runtime media registration is unavailable.")
-        owner_active = getattr(self._registry, "owner_active", None)
-        if callable(owner_active) and not owner_active(
-            self._generation, self._registered_sources
-        ):
-            raise StaleGenerationError(
-                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
-            )
+        self._check_owner()
         source_name = f"external:{self._plugin_id}"
         public_info = source.video_source
         source_id = (
@@ -442,92 +426,73 @@ class _ExternalMedia:
             ),
             default=public_info.default if public_info else True,
         )
-        previous = self._registry.register(
-            CameraMedia(
-                device_id=source.device_id,
-                stream_uri=source.stream_uri,
-                snapshot_uri=source.snapshot_uri,
-                username=source.username,
-                password=source.password,
-                profile_token=source.profile_token,
-                source=source_name,
-                video_source=video_source,
-            ),
-            owner=self._generation,
+        media = CameraMedia(
+            device_id=source.device_id,
+            stream_uri=source.stream_uri,
+            snapshot_uri=source.snapshot_uri,
+            username=source.username,
+            password=source.password,
+            profile_token=source.profile_token,
+            source=source_name,
+            video_source=video_source,
         )
-        if previous is not None and previous[1] is not self._generation:
-            self._previous_sources.setdefault((source.device_id, source_id), previous)
-        self._registered.add(source.device_id)
-        self._registered_sources.add((source.device_id, source_id))
-
-    def commit(self) -> None:
-        self._committed = True
-        self._previous_sources.clear()
+        key = (source.device_id, source_id)
+        if self._pending is not None:
+            self._pending[key] = media
+        else:
+            self._registry.register(media, owner=self._generation)
+            self._registered_sources.add(key)
 
     def begin_start(self) -> None:
-        self._committed = False
+        # Keep the active generation visible while plugin code can still fail.
+        self._pending = {}
+
+    def commit(self) -> None:
+        pending, self._pending = self._pending, None
+        if not pending or self._registry is None:
+            return
+        self._check_owner()
+        replaced = []
+        try:
+            # Publication is synchronous. If a registry limit rejects a later
+            # profile, restore every displaced source before yielding control.
+            for key, media in pending.items():
+                previous = self._registry.register(media, owner=self._generation)
+                if previous is not None:
+                    replaced.append(previous)
+                self._registered_sources.add(key)
+        except BaseException:
+            self.close()
+            for source, owner in replaced:
+                self._registry.register(source, owner=owner)
+            raise
 
     def unregister(self, device_id: str) -> None:
-        if self._closed:
-            raise StaleGenerationError(
-                f"Plugin {self._plugin_id!r} runtime generation is no longer active"
-            )
-        if device_id not in self._registered:
-            return
-        if self._registry is not None:
+        self._check_owner()
+        if self._pending is not None:
+            self._pending = {k: v for k, v in self._pending.items() if k[0] != device_id}
+        if self._registry is not None and any(k[0] == device_id for k in self._registered_sources):
             self._registry.unregister(
-                device_id,
-                source=f"external:{self._plugin_id}",
-                owner=self._generation,
+                device_id, source=f"external:{self._plugin_id}", owner=self._generation
             )
-        self._registered.discard(device_id)
-        self._registered_sources = {
-            key for key in self._registered_sources if key[0] != device_id
-        }
-        previous = [
-            self._previous_sources.pop(key)
-            for key in tuple(self._previous_sources)
-            if key[0] == device_id
-        ]
-        if self._registry is not None and not self._committed:
-            for source, owner in previous:
-                self._registry.register(source, owner=owner)
+            self._registered_sources = {k for k in self._registered_sources if k[0] != device_id}
 
     def begin_shutdown(self) -> None:
-        if not self._closed and not self._stopping:
-            self._stopping = True
+        self._stopping = True
 
     def close(self) -> None:
-        # Idempotent and cancellation-safe: close performs no awaits.
         if self._closed:
             return
         self._closed = True
-        devices = tuple(self._registered)
-        self._registered.clear()
+        self._pending = None
+        devices = {device_id for device_id, _ in self._registered_sources}
         self._registered_sources.clear()
         if self._registry is None:
             return
         for device_id in devices:
-            try:
-                self._registry.unregister(
-                    device_id,
-                    source=f"external:{self._plugin_id}",
-                    owner=self._generation,
-                )
-            except StaleGenerationError:
-                logger.debug(
-                    "Media sources of plugin %s were already owned by a newer generation",
-                    self._plugin_id,
-                )
-                continue
-            previous = [
-                self._previous_sources.pop(key)
-                for key in tuple(self._previous_sources)
-                if key[0] == device_id
-            ]
-            if not self._committed:
-                for source, owner in previous:
-                    self._registry.register(source, owner=owner)
+            self._registry.unregister(
+                device_id, source=f"external:{self._plugin_id}", owner=self._generation
+            )
 
 
 def _public_device(value: Mapping[str, object], plugin_id: str) -> plugin_api.DeviceConfig:
@@ -732,6 +697,7 @@ class ExternalManagedPlugin(ManagedPlugin):
             self._release_generation()
             raise
         except Exception:
+            self._shutdown_degraded = True
             logger.warning(
                 "Plugin %s drain failed during stop; releasing its resources",
                 self._manifest.id,
