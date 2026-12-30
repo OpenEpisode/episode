@@ -340,6 +340,10 @@ class RetentionService:
             shared.waiters -= 1
             if shared.waiters == 0 and not shared.task.done():
                 # Nobody is left to use the result: stop counting and close the connection.
+                # Unregister first, so a request arriving while the cancelled computation
+                # unwinds starts afresh instead of joining it.
+                if self._previews_in_flight.get(key) is shared:
+                    del self._previews_in_flight[key]
                 shared.task.cancel()
                 await asyncio.gather(shared.task, return_exceptions=True)
 

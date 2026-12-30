@@ -1635,3 +1635,123 @@ async def test_cancelling_every_waiter_stops_the_shared_preview(tmp_path, monkey
         assert again.result_state == "estimate" and len(opened) == 2
     finally:
         await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_request_after_last_waiter_cancels_computes_afresh(tmp_path, monkeypatch):
+    repository = await _repository(tmp_path)
+    try:
+        await _store_policy(repository)
+        service = _service(repository, tmp_path)
+        opened = _track_connections(monkeypatch)
+        unwinding = asyncio.Event()
+        finish = asyncio.Event()
+        real = retention_module.count_retention_impact
+        calls = 0
+
+        async def slow_to_cancel(conn, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    # Like a query still unwinding in the worker thread after cancellation.
+                    unwinding.set()
+                    await finish.wait()
+                    raise
+            return await real(conn, **kwargs)
+
+        monkeypatch.setattr(retention_module, "count_retention_impact", slow_to_cancel)
+
+        first = asyncio.create_task(service.preview(enabled=True, retention_days=7, now=NOW))
+        while calls == 0:
+            await asyncio.sleep(0.01)
+        first.cancel()
+        await asyncio.wait_for(unwinding.wait(), timeout=10)
+
+        # The cancelled computation has not finished; an identical request must not join it.
+        second = asyncio.create_task(service.preview(enabled=True, retention_days=7, now=NOW))
+        await asyncio.sleep(0.05)
+        finish.set()
+        result = await asyncio.wait_for(second, timeout=10)
+
+        assert result.proposed_days == 7 and result.result_state == "estimate"
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        assert len(opened) == 2
+        for connection in opened:
+            await _assert_closed(connection)
+    finally:
+        await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_a_failing_shared_preview_reaches_every_waiter(tmp_path, monkeypatch):
+    repository = await _repository(tmp_path)
+    try:
+        await _store_policy(repository)
+        service = _service(repository, tmp_path)
+        opened = _track_connections(monkeypatch)
+        release = asyncio.Event()
+        real = retention_module.count_retention_impact
+        failing = True
+
+        async def fail_once_released(conn, **kwargs):
+            if failing:
+                await release.wait()
+                raise RuntimeError("count failed")
+            return await real(conn, **kwargs)
+
+        monkeypatch.setattr(retention_module, "count_retention_impact", fail_once_released)
+
+        tasks = [
+            asyncio.create_task(service.preview(enabled=True, retention_days=7, now=NOW))
+            for _ in range(3)
+        ]
+        await asyncio.sleep(0.1)
+        release.set()
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        assert all(isinstance(result, RuntimeError) for result in results)
+        assert len(opened) == 1
+        await _assert_closed(opened[0])
+
+        # The failure is not cached: the next request computes afresh.
+        failing = False
+        again = await service.preview(enabled=True, retention_days=7, now=NOW)
+        assert again.result_state == "estimate" and len(opened) == 2
+    finally:
+        await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_a_save_during_a_preview_stops_later_requests_joining_it(tmp_path, monkeypatch):
+    repository = await _repository(tmp_path)
+    try:
+        await _store_policy(repository)
+        service = _service(repository, tmp_path)
+        opened = _track_connections(monkeypatch)
+        gate = _Gate(monkeypatch)
+
+        before = asyncio.create_task(service.preview(enabled=True, retention_days=7, now=NOW))
+        await gate.wait_started(1)
+        await service.set_policy(enabled=False, retention_days=30)
+
+        after = asyncio.create_task(service.preview(enabled=True, retention_days=7, now=NOW))
+        await gate.wait_started(2)
+        gate.release.set()
+        old, new = await asyncio.gather(before, after)
+
+        # The later request computed against the new stored policy, not the running preview.
+        assert len(opened) == 2
+        assert old.fingerprint != new.fingerprint
+        assert old.current.enabled is True and new.current.enabled is False
+        with pytest.raises(retention_module.StaleRetentionPreviewError):
+            await service.set_policy(
+                enabled=True, retention_days=7, expected_fingerprint=old.fingerprint
+            )
+        for connection in opened:
+            await _assert_closed(connection)
+    finally:
+        await repository.close()
