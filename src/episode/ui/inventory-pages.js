@@ -5,7 +5,7 @@ import {
   pageHeader,
   sectionHeading,
 } from "./components.js";
-import { closeDialog, confirmDialog, notify } from "./dialogs.js";
+import { notify } from "./dialogs.js";
 import { describeDeviceEventFilter, deviceEventFilterBadge } from "./event-filter.js";
 import { escHtml } from "./dom.js";
 import { fmtBytes, fmtShort, plural, titleCase } from "./format.js";
@@ -17,6 +17,7 @@ import {
   openDeviceEditor,
 } from "./inventory.js";
 import { refreshRetentionPolicy } from "./retention-policy.js";
+import { openRetentionConfirm, renderRetentionNotices } from "./retention-preview.js";
 import { showContent, showError, showLoading } from "./view.js";
 
 let inventoryAreas = [];
@@ -314,18 +315,15 @@ window.saveRetention = form => {
   const data = new FormData(form);
   const retentionDays = Number(data.get("retention_days"));
   const enabled = data.get("retention_enabled") === "true";
-  confirmDialog({
+  return openRetentionConfirm({
+    enabled,
+    retentionDays,
     title: enabled ? "Confirm visual Evidence retention?" : "Disable automatic deletion?",
-    message: enabled
+    existingMessage: enabled
       ? `OpenEpisode will automatically and permanently delete managed visual Evidence older than ${retentionDays} days.`
       : "Managed visual Evidence will be retained indefinitely unless manually removed. A persistent warning will remain visible.",
     confirmLabel: enabled ? "Confirm retention" : "Disable retention",
-    onConfirm: async () => {
-      await apiRequest("/settings/retention", {
-        method: "PUT",
-        body: { enabled, retention_days: retentionDays },
-      });
-      closeDialog();
+    onSaved: async () => {
       notify(
         enabled ? "Visual Evidence retention updated" : "Automatic retention disabled",
         enabled ? "success" : "warning",
@@ -629,9 +627,7 @@ function renderRetentionSettings(retention) {
         <input name="retention_days" type="number" min="1" max="3650" required value="${retention.retention_days}">
       </label>
       <button type="submit" class="button button-primary system-retention-save">Save retention</button>
-      ${retention.policy_state === "unconfirmed" ? '<div class="field-span notice notice-warning"><strong>Retention policy not yet confirmed</strong><span>The 30-day default is already active and removes eligible material; confirm it or choose another period.</span></div>' : ""}
-      ${retention.policy_state === "disabled" ? '<div class="field-span notice notice-danger"><strong>Automatic deletion is disabled</strong><span>Managed visual Evidence will remain until manually removed.</span></div>' : ""}
-      ${(retention.warnings || []).includes("policy_unreadable") ? '<div class="field-span notice notice-warning"><span>The stored retention policy could not be read. The 30-day default is in effect. Review and confirm the policy.</span></div>' : ""}
+      ${renderRetentionNotices(retention)}
       <div class="field-span ${(retention.warnings || []).includes("long_retention") ? "notice notice-warning " : ""}configuration-note">${escHtml(retention.notice)}</div>
     </form>
   </section>`;

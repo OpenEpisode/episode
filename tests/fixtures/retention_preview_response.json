@@ -1,0 +1,50 @@
+{
+  "already_eligible": {
+    "examined_rows": 2,
+    "incomplete_recordings": 0,
+    "items": 2,
+    "known_bytes": 200,
+    "mismatched_bundle_items": 0,
+    "partial": false,
+    "picture_bytes": 0,
+    "pictures": 0,
+    "protected_items": 0,
+    "protected_partial": false,
+    "shared_file_items": 0,
+    "unassigned_items": 1,
+    "unknown_size_items": 0
+  },
+  "computed_at": "2026-08-25T12:00:00Z",
+  "consequence": "deletes_more",
+  "current": {
+    "confirmed_at": "2026-08-25T12:00:00Z",
+    "enabled": true,
+    "policy_state": "configured",
+    "retention_days": 30
+  },
+  "deletes_on_confirm": true,
+  "fingerprint": "fa2f9ef8f45c99e4",
+  "last_run": null,
+  "newly_eligible": {
+    "examined_rows": 4,
+    "incomplete_recordings": 0,
+    "items": 1,
+    "known_bytes": 60,
+    "mismatched_bundle_items": 0,
+    "partial": false,
+    "picture_bytes": 25,
+    "pictures": 1,
+    "protected_items": 1,
+    "protected_partial": false,
+    "shared_file_items": 0,
+    "unassigned_items": 0,
+    "unknown_size_items": 0
+  },
+  "next_cleanup_at": null,
+  "proposed": {
+    "enabled": true,
+    "retention_days": 7
+  },
+  "result_state": "estimate",
+  "warnings": []
+}

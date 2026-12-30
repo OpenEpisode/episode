@@ -232,6 +232,25 @@ class AlertResponse(ApiModel):
 class RetentionSettingsUpdate(ApiModel):
     enabled: bool
     retention_days: int = Field(ge=1, le=3650)
+    preview_fingerprint: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description=(
+            "Fingerprint from the retention preview the operator reviewed. Required when "
+            "enabled is true, because every enabled save runs cleanup immediately."
+        ),
+    )
+
+
+class RetentionRunResponse(ApiModel):
+    state: Literal["running", "completed", "failed", "cancelled"]
+    examined: int
+    expired: int
+    skipped: int
+    failed: int
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 class RetentionSettingsResponse(ApiModel):
@@ -243,9 +262,58 @@ class RetentionSettingsResponse(ApiModel):
     notice: str
     state: OperationalState
     last_cleanup_at: datetime | None = None
+    next_cleanup_at: datetime | None = None
+    last_run: RetentionRunResponse | None = None
     expired_count: int = 0
     failure_count: int = 0
     last_error: str | None = None
+
+
+class RetentionImpactResponse(ApiModel):
+    """Counts only. Bytes are lower bounds; see the retention documentation."""
+
+    items: int
+    unassigned_items: int
+    incomplete_recordings: int
+    pictures: int
+    picture_bytes: int
+    known_bytes: int
+    unknown_size_items: int
+    shared_file_items: int
+    mismatched_bundle_items: int
+    protected_items: int
+    protected_partial: bool
+    examined_rows: int
+    partial: bool
+
+
+class RetentionPolicyView(ApiModel):
+    enabled: bool
+    retention_days: int
+    policy_state: Literal["unconfirmed", "configured", "disabled"]
+    confirmed_at: datetime | None = None
+
+
+class RetentionProposedPolicy(ApiModel):
+    enabled: bool
+    retention_days: int
+
+
+class RetentionPreviewResponse(ApiModel):
+    current: RetentionPolicyView
+    proposed: RetentionProposedPolicy
+    consequence: Literal[
+        "deletes_more", "deletes_less", "stops_deletion", "starts_deletion", "unchanged"
+    ]
+    deletes_on_confirm: bool
+    already_eligible: RetentionImpactResponse | None = None
+    newly_eligible: RetentionImpactResponse | None = None
+    result_state: Literal["estimate", "partial", "unavailable", "not_applicable"]
+    fingerprint: str
+    computed_at: datetime
+    warnings: list[Literal["policy_unreadable", "long_retention"]] = Field(default_factory=list)
+    next_cleanup_at: datetime | None = None
+    last_run: RetentionRunResponse | None = None
 
 
 class EpisodeLifecycleSettingsUpdate(ApiModel):

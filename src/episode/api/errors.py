@@ -21,6 +21,7 @@ _STATUS_CODES = {
     410: "gone",
     413: "payload_too_large",
     422: "validation_error",
+    428: "precondition_required",
     429: "rate_limited",
     503: "service_unavailable",
 }

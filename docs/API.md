@@ -179,7 +179,9 @@ JSON API errors use one envelope:
 ```
 
 Validation errors use `validation_error` and include details with `location`,
-`message`, and `type`. Unexpected failures return a generic `internal_error`;
+`message`, and `type`. A request that requires a prior review, such as an
+enabled retention save without its preview fingerprint, returns `428` with
+`precondition_required`. Unexpected failures return a generic `internal_error`;
 private exception details remain in server logs.
 
 The Event input is the deliberate exception: once a delivery has been preserved,
@@ -302,12 +304,55 @@ and Episode manifests, while its file and thumbnail endpoints return `410`.
 ## Retention settings
 
 `GET /api/v1/settings/retention` returns the global visual Evidence policy,
-confirmation state, and cleanup status. A new installation reports an active
-30-day policy with `policy_state: "unconfirmed"`.
-`PUT /api/v1/settings/retention` accepts `enabled` and `retention_days` from 1
-through 3650; any successful update records explicit administrator confirmation.
-Updating an enabled policy immediately runs one cleanup pass. A disabled policy
-does not delete Evidence and reports `policy_state: "disabled"` so clients can
+confirmation state, and cleanup status, including `last_run` (the latest sweep's
+counts and timestamps) and `next_cleanup_at` (`null` while retention is disabled,
+the service is stopped, or a sweep is running). A new installation reports an
+active 30-day policy with `policy_state: "unconfirmed"`.
+
+`GET /api/v1/settings/retention/preview?enabled=<bool>&retention_days=<1-3650>`
+describes what saving that policy would do, without changing anything. It never
+deletes, writes a setting, or records confirmation. It returns:
+
+- `current` and `proposed` policies, and a `consequence` of `deletes_more`,
+  `deletes_less`, `stops_deletion`, `starts_deletion`, or `unchanged`.
+- `deletes_on_confirm`: `true` whenever the proposed policy is enabled, because
+  every enabled save runs cleanup immediately and removes everything already
+  eligible under the new cutoff, including material waiting from earlier
+  sweeps.
+- `already_eligible` (eligible under the current effective cutoff and waiting
+  for cleanup) and `newly_eligible` (made eligible by the proposed cutoff).
+  Both are counts only: `items`, `unassigned_items`, `incomplete_recordings`,
+  `pictures` (embedded Event pictures), `picture_bytes`, `known_bytes`,
+  `unknown_size_items`, `shared_file_items`, `mismatched_bundle_items`,
+  `protected_items`, `protected_partial`, `examined_rows`, and `partial`. Byte
+  figures are lower bounds: they sum only recorded sizes of files that would
+  be removed, and exclude shared files, items without a recorded size,
+  recordings whose bundle directory would not be removed, and time-lapse
+  files. `protected_items` counts material in Episodes that are not yet
+  sealed; it is not deleted, and cleanup rechecks every item when it runs.
+  Both objects are `null` when `result_state` is `not_applicable` or
+  `unavailable`.
+- `result_state`: `estimate`, `partial` (the count stopped at a bounded number of
+  rows), `unavailable` (the count did not finish within its time budget), or
+  `not_applicable` (the proposed policy is disabled).
+- `fingerprint`, `computed_at`, `warnings`, `next_cleanup_at`, and `last_run`.
+
+The preview reads on its own read-only database connection with a time and row
+budget, so it does not stall ingestion. It exposes no path, Evidence ID, or
+Event ID, and returns `503` when retention is unavailable.
+
+`PUT /api/v1/settings/retention` accepts `enabled`, `retention_days` from 1
+through 3650, and `preview_fingerprint`; any successful update records explicit
+administrator confirmation. Updating an enabled policy immediately runs one
+cleanup pass. `preview_fingerprint` must be the `fingerprint` of a preview the
+operator reviewed whenever `enabled` is `true`: a missing value returns `428`
+("Review the retention preview before confirming.") and a value that no longer
+matches the stored policy returns `409` ("The retention policy changed after
+this preview. Review the new preview before confirming."). Neither error changes
+the policy or runs cleanup, and the comparison and the write are atomic, so two
+saves carrying the same fingerprint cannot both succeed. A fingerprint is a
+change detector, not authorization. Saving `enabled: false` needs no fingerprint,
+does not delete Evidence, and reports `policy_state: "disabled"` so clients can
 keep the condition visible.
 
 ## Current views

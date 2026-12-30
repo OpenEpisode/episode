@@ -1,8 +1,9 @@
-import { api, apiRequest } from "./api.js";
+import { api } from "./api.js";
 import { pageHeader } from "./components.js";
-import { closeDialog, confirmDialog, notify } from "./dialogs.js";
+import { notify } from "./dialogs.js";
 import { openAreaEditor, openDeviceEditor } from "./inventory.js";
 import { refreshRetentionPolicy } from "./retention-policy.js";
+import { openRetentionConfirm } from "./retention-preview.js";
 import { showContent, showError, showLoading } from "./view.js";
 
 let areas = [];
@@ -130,16 +131,13 @@ window.startOnboardingDevice = () => openDeviceEditor(
   welcome,
 );
 window.confirmDefaultRetention = retentionDays => {
-  confirmDialog({
+  return openRetentionConfirm({
+    enabled: true,
+    retentionDays,
     title: `Confirm ${retentionDays}-day retention?`,
-    message: "OpenEpisode will automatically and permanently delete managed visual Evidence older than this period. Exported and externally stored copies are not covered.",
+    existingMessage: "OpenEpisode will automatically and permanently delete managed visual Evidence older than this period. Exported and externally stored copies are not covered.",
     confirmLabel: "Confirm retention",
-    onConfirm: async () => {
-      await apiRequest("/settings/retention", {
-        method: "PUT",
-        body: { enabled: true, retention_days: retentionDays },
-      });
-      closeDialog();
+    onSaved: async () => {
       notify("Visual Evidence retention confirmed");
       await refreshRetentionPolicy();
       await welcome();

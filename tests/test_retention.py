@@ -254,9 +254,18 @@ async def test_retention_settings_api_updates_policy_and_exposes_status(tmp_path
     try:
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
             initial = await client.get("/api/v1/settings/retention")
+            # Enabled saves run cleanup at once, so they carry the reviewed preview's fingerprint.
+            preview = await client.get(
+                "/api/v1/settings/retention/preview",
+                params={"enabled": True, "retention_days": 15},
+            )
             updated = await client.put(
                 "/api/v1/settings/retention",
-                json={"enabled": True, "retention_days": 15},
+                json={
+                    "enabled": True,
+                    "retention_days": 15,
+                    "preview_fingerprint": preview.json()["fingerprint"],
+                },
             )
             disabled = await client.put(
                 "/api/v1/settings/retention",

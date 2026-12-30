@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { moduleUrl, openDialogStub, retentionPreviewModuleUrl } from "./retention-harness.mjs";
 
-const moduleUrl = source =>
-  "data:text/javascript;base64," + Buffer.from(source).toString("base64");
 const source = await readFile(
   new URL("../../src/episode/ui/inventory-pages.js", import.meta.url),
   "utf8",
@@ -24,7 +23,7 @@ const componentsUrl = moduleUrl(`
   export function sectionHeading() { return ""; }
 `);
 const dialogsUrl = moduleUrl(`
-  export function confirmDialog(options) { globalThis.systemConfirmation = options; }
+  ${openDialogStub("systemDialog")}
   export function closeDialog() { globalThis.systemDialogCloses += 1; }
   export function notify(message) { globalThis.systemNotification = message; }
 `);
@@ -57,6 +56,7 @@ const inventoryUrl = moduleUrl(`
   export function openAreaEditor() {}
   export function openDeviceEditor() {}
 `);
+const retentionPreviewUrl = await retentionPreviewModuleUrl({ apiUrl, dialogsUrl });
 const retentionPolicyUrl = moduleUrl(`
   export async function refreshRetentionPolicy() { globalThis.policyRefreshes += 1; }
 `);
@@ -125,6 +125,16 @@ globalThis.systemResponses = {
     confirmed_at: null,
     notice: "Retention requirements vary by jurisdiction and use case.",
   },
+  // The golden API response, counted "now" so the preview is not stale at confirmation.
+  "/settings/retention/preview?enabled=true&retention_days=15": {
+    ...JSON.parse(
+      await readFile(
+        new URL("../fixtures/retention_preview_response.json", import.meta.url),
+        "utf8",
+      ),
+    ),
+    computed_at: new Date().toISOString(),
+  },
   "/settings/episode": {
     quiescent_grace_seconds: 5,
     default_quiescent_grace_seconds: 5,
@@ -146,6 +156,7 @@ const module = await import(moduleUrl(
     .replace('"./timeline.js"', JSON.stringify(timelineUrl))
     .replace('"./inventory.js"', JSON.stringify(inventoryUrl))
     .replace('"./retention-policy.js"', JSON.stringify(retentionPolicyUrl))
+    .replace('"./retention-preview.js"', JSON.stringify(retentionPreviewUrl))
     .replace('"./view.js"', JSON.stringify(viewUrl)),
 ));
 
@@ -252,13 +263,29 @@ test("System separates overview, recording, and storage concerns", async () => {
   assert.match(globalThis.systemHtml, /name="retention_enabled"[^>]+checked/);
   assert.doesNotMatch(globalThis.systemHtml, /Interrupted recordings/);
 
-  globalThis.window.saveRetention({ retention_days: "15", retention_enabled: "true" });
-  assert.match(globalThis.systemConfirmation.message, /permanently delete.*15 days/);
-  await globalThis.systemConfirmation.onConfirm();
+  await globalThis.window.saveRetention({ retention_days: "15", retention_enabled: "true" });
+  const dialog = globalThis.systemDialog;
+  // The existing confirmation sentence is kept verbatim ahead of the preview.
+  assert.match(
+    dialog.options.content,
+    /OpenEpisode will automatically and permanently delete managed visual Evidence older than 15 days\./,
+  );
+  assert.match(dialog.body.innerHTML, /Current: 30 days\. Proposed: 7 days\./);
+  assert.equal(dialog.submit.disabled, false);
+  await dialog.options.onSubmit();
 
   assert.deepEqual(globalThis.systemRequests, [{
     path: "/settings/retention",
-    options: { method: "PUT", body: { enabled: true, retention_days: 15 } },
+    options: {
+      method: "PUT",
+      body: {
+        enabled: true,
+        retention_days: 15,
+        preview_fingerprint: globalThis.systemResponses[
+          "/settings/retention/preview?enabled=true&retention_days=15"
+        ].fingerprint,
+      },
+    },
   }]);
   assert.equal(globalThis.systemNotification, "Visual Evidence retention updated");
   assert.equal(globalThis.systemDialogCloses, 1);
@@ -268,11 +295,18 @@ test("System separates overview, recording, and storage concerns", async () => {
 test("System requires explicit confirmation before disabling retention", async () => {
   globalThis.systemRequests = [];
   globalThis.systemDialogCloses = 0;
-  globalThis.window.saveRetention({ retention_days: "30", retention_enabled: null });
+  // No preview is served for this proposal: the failed preview must not block disabling.
+  await globalThis.window.saveRetention({ retention_days: "30", retention_enabled: null });
+  const dialog = globalThis.systemDialog;
 
-  assert.match(globalThis.systemConfirmation.title, /Disable automatic deletion/);
-  assert.match(globalThis.systemConfirmation.message, /retained indefinitely/);
-  await globalThis.systemConfirmation.onConfirm();
+  assert.match(dialog.options.title, /Disable automatic deletion/);
+  assert.match(
+    dialog.options.content,
+    /Managed visual Evidence will be retained indefinitely unless manually removed\. A persistent warning will remain visible\./,
+  );
+  assert.match(dialog.body.innerHTML, /The preview could not be loaded\./);
+  assert.equal(dialog.submit.disabled, false);
+  await dialog.options.onSubmit();
 
   assert.deepEqual(globalThis.systemRequests, [{
     path: "/settings/retention",
