@@ -30,6 +30,8 @@ DEFAULT_RETENTION_DAYS = 30
 PREVIEW_MAX_ROWS = 100_000
 #: Wall-clock budget for one preview's queries, enforced on the preview connection only.
 PREVIEW_TIME_BUDGET_SECONDS = 5.0
+#: Previews allowed to count at once; further ones wait for a slot within the time budget.
+PREVIEW_MAX_CONCURRENT = 2
 _PREVIEW_PROGRESS_OPS = 1000
 _ABSENT_POLICY = "<absent>"
 
@@ -48,7 +50,15 @@ class RetentionPolicy:
 
 
 class StaleRetentionPreviewError(Exception):
-    """The stored policy changed after the preview the caller confirmed."""
+    """The stored policy or the proposal differs from the one the caller previewed."""
+
+
+class RetentionPreviewRequiredError(Exception):
+    """Enabling retention needs the fingerprint of a preview the caller reviewed."""
+
+
+class RetentionPreviewBusyError(Exception):
+    """No preview slot became free within the time budget; try again shortly."""
 
 
 @dataclass(frozen=True)
@@ -125,6 +135,20 @@ class RetentionRunProgress:
         }
 
 
+@dataclass
+class _SharedPreview:
+    """One preview computation and the number of callers still waiting for it."""
+
+    task: asyncio.Task
+    waiters: int = 0
+
+
+def _fingerprint(stored: str | None, enabled: bool, retention_days: int) -> str:
+    text = _ABSENT_POLICY if stored is None else stored
+    proposal = f"{text}\x1f{'1' if enabled else '0'}\x1f{retention_days}"
+    return hashlib.sha256(proposal.encode()).hexdigest()[:16]
+
+
 class RetentionService:
     """Expire Episode-managed visual material under one global policy."""
 
@@ -153,6 +177,8 @@ class RetentionService:
         self._task: asyncio.Task | None = None
         self._cleanup_lock = asyncio.Lock()
         self._policy_lock = asyncio.Lock()
+        self._preview_slots = asyncio.Semaphore(PREVIEW_MAX_CONCURRENT)
+        self._previews_in_flight: dict[tuple, _SharedPreview] = {}
         self._next_cleanup_at: datetime | None = None
         self._last_cleanup_at: datetime | None = None
         self._last_error: str | None = None
@@ -215,11 +241,14 @@ class RetentionService:
     async def get_retention_days(self) -> int:
         return (await self.get_policy()).retention_days
 
-    async def policy_fingerprint(self) -> str:
-        """Short digest of the stored policy value; it changes whenever the policy is saved."""
+    async def policy_fingerprint(self, *, enabled: bool, retention_days: int) -> str:
+        """Short digest binding the stored policy value and one proposed policy.
+
+        It changes whenever the policy is saved and differs for every proposal, so a preview
+        of one change cannot authorize saving another.
+        """
         value = await self._repository.get_system_setting(RETENTION_POLICY_SETTING)
-        text = _ABSENT_POLICY if value is None else value
-        return hashlib.sha256(text.encode()).hexdigest()[:16]
+        return _fingerprint(value, enabled, retention_days)
 
     async def set_policy(
         self,
@@ -230,13 +259,18 @@ class RetentionService:
     ) -> RetentionPolicy:
         """Store the policy, then run cleanup when it is enabled.
 
-        With ``expected_fingerprint`` the save applies only if the stored policy is still the
-        one that fingerprint describes; the comparison and the write are atomic, so two saves
-        carrying the same fingerprint cannot both succeed.
+        Enabling needs the fingerprint of a reviewed preview of this very proposal
+        (``RetentionPreviewRequiredError`` otherwise), because it starts deleting at once. The
+        save applies only if the stored policy is still the one that fingerprint describes and
+        ``enabled``/``retention_days`` are what was previewed (``StaleRetentionPreviewError``
+        otherwise); the comparison and the write are atomic, so two saves carrying the same
+        fingerprint cannot both succeed. Disabling only stops deletion, so it never needs one.
         """
         days = retention_days
         if days < 1 or days > 3650:
             raise ValueError("Retention period must be between 1 and 3650 days")
+        if enabled and expected_fingerprint is None:
+            raise RetentionPreviewRequiredError
         policy = RetentionPolicy(
             enabled=enabled,
             retention_days=days,
@@ -246,8 +280,8 @@ class RetentionService:
             # Disabling only stops deletion, so a fingerprint sent with it is never checked.
             if (
                 enabled
-                and expected_fingerprint is not None
-                and await self.policy_fingerprint() != expected_fingerprint
+                and await self.policy_fingerprint(enabled=enabled, retention_days=days)
+                != expected_fingerprint
             ):
                 raise StaleRetentionPreviewError
             await self._repository.set_system_setting(
@@ -279,11 +313,51 @@ class RetentionService:
         Counts run on their own read-only connection with a time budget, so ingestion and
         every other repository call are never stalled or interrupted. Cleanup still rechecks
         each item when it runs; this grants no authority to delete anything.
+
+        At most ``PREVIEW_MAX_CONCURRENT`` previews count at once. Identical requests in flight
+        (same proposal against the same stored policy) share one computation, which keeps
+        running while any of them still waits. A preview that gets no slot within the time
+        budget raises ``RetentionPreviewBusyError``.
         """
         if retention_days < 1 or retention_days > 3650:
             raise ValueError("Retention period must be between 1 and 3650 days")
+        stored = await self._repository.get_system_setting(RETENTION_POLICY_SETTING)
+        key = (enabled, retention_days, stored, now)
+        shared = self._previews_in_flight.get(key)
+        if shared is None:
+            task = asyncio.create_task(
+                self._compute_preview(enabled, retention_days, stored, now),
+                name="retention-preview",
+            )
+            shared = _SharedPreview(task)
+            self._previews_in_flight[key] = shared
+            task.add_done_callback(lambda done: self._finish_preview(key, shared, done))
+        shared.waiters += 1
+        try:
+            # The shield keeps one caller's cancellation from reaching the shared computation.
+            return await asyncio.shield(shared.task)
+        finally:
+            shared.waiters -= 1
+            if shared.waiters == 0 and not shared.task.done():
+                # Nobody is left to use the result: stop counting and close the connection.
+                shared.task.cancel()
+                await asyncio.gather(shared.task, return_exceptions=True)
+
+    def _finish_preview(self, key: tuple, shared: _SharedPreview, task: asyncio.Task) -> None:
+        if self._previews_in_flight.get(key) is shared:
+            del self._previews_in_flight[key]
+        if not task.cancelled():
+            task.exception()  # Retrieved here so an unwaited failure is never logged twice.
+
+    async def _compute_preview(
+        self,
+        enabled: bool,
+        retention_days: int,
+        stored: str | None,
+        now: datetime | None,
+    ) -> RetentionPreview:
         observed_at = now or datetime.now(tz=timezone.utc)
-        fingerprint = await self.policy_fingerprint()
+        fingerprint = _fingerprint(stored, enabled, retention_days)
         current = await self.get_policy()
         warnings = self.warnings()
         if enabled and retention_days > DEFAULT_RETENTION_DAYS and "long_retention" not in warnings:
@@ -307,7 +381,11 @@ class RetentionService:
             current_cutoff = (
                 observed_at - timedelta(days=current.retention_days) if current.enabled else None
             )
-            counted = await self._count_impacts(proposed_cutoff, current_cutoff)
+            await self._acquire_preview_slot()
+            try:
+                counted = await self._count_impacts(proposed_cutoff, current_cutoff)
+            finally:
+                self._preview_slots.release()
             if counted is None:
                 result_state = "unavailable"
             else:
@@ -329,6 +407,12 @@ class RetentionService:
             next_cleanup_at=self._scheduled_cleanup(),
             last_run=self._last_run.public() if self._last_run else None,
         )
+
+    async def _acquire_preview_slot(self) -> None:
+        try:
+            await asyncio.wait_for(self._preview_slots.acquire(), PREVIEW_TIME_BUDGET_SECONDS)
+        except TimeoutError:
+            raise RetentionPreviewBusyError from None
 
     async def _count_impacts(
         self, proposed_cutoff: datetime, current_cutoff: datetime | None

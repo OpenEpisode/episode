@@ -489,10 +489,17 @@ confirmation time. Cleanup still rechecks every item when it deletes it, so an
 item that joined an open Episode after the preview is kept. Deleted items leave
 an expiry record; exported and externally stored copies are not covered.
 
+At most two previews count at once and identical ones share a single count. If
+a preview cannot get a slot within its time budget the API answers `429` with
+`Retry-After: 2` and the dialog shows the same retry state as any failed
+preview: Retry is offered, and disabling is still allowed.
+
 An enabled save must carry the fingerprint of the preview the operator reviewed
-(`preview_fingerprint` in the REST API). Without it the API answers `428` ("Review
+for that same proposal (`preview_fingerprint` in the REST API); a preview of one
+period cannot confirm another. Without it the API answers `428` ("Review
 the retention preview before confirming."); if another operator changed the
-policy after the preview, it answers `409` ("The retention policy changed after
+policy after the preview, or the saved period differs from the previewed one, it
+answers `409` ("The retention policy changed after
 this preview. Review the new preview before confirming."). Neither changes the
 policy or runs cleanup; the dialog refreshes and asks for a second confirmation,
 as it also does when a preview is more than five minutes old. Disabling

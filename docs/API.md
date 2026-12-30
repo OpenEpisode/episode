@@ -339,16 +339,25 @@ deletes, writes a setting, or records confirmation. It returns:
 
 The preview reads on its own read-only database connection with a time and row
 budget, so it does not stall ingestion. It exposes no path, Evidence ID, or
-Event ID, and returns `503` when retention is unavailable.
+Event ID, and returns `503` when retention is unavailable. At most two previews
+count at once; identical requests in flight share one computation. A preview
+that gets no slot within its time budget returns `429` (`rate_limited`,
+"Another retention preview is running. Retry shortly.") with `Retry-After: 2`;
+nothing has changed and the request can simply be repeated. The `fingerprint`
+binds the stored policy and this proposal (`enabled` and `retention_days`).
 
 `PUT /api/v1/settings/retention` accepts `enabled`, `retention_days` from 1
 through 3650, and `preview_fingerprint`; any successful update records explicit
 administrator confirmation. Updating an enabled policy immediately runs one
-cleanup pass. `preview_fingerprint` must be the `fingerprint` of a preview the
-operator reviewed whenever `enabled` is `true`: a missing value returns `428`
-("Review the retention preview before confirming.") and a value that no longer
-matches the stored policy returns `409` ("The retention policy changed after
-this preview. Review the new preview before confirming."). Neither error changes
+cleanup pass. `preview_fingerprint` must be the `fingerprint` of a preview of
+this same proposal that the operator reviewed whenever `enabled` is `true`: a
+missing value returns `428` ("Review the retention preview before confirming.")
+and a value that no longer matches returns `409` ("The retention policy changed
+after this preview. Review the new preview before confirming."). The value
+stops matching when the stored policy changed after the preview or when the
+saved `enabled`/`retention_days` differ from the previewed ones, so a preview of
+30 to 7 days cannot save 1 day. The service enforces this rule, not the
+endpoint. Neither error changes
 the policy or runs cleanup, and the comparison and the write are atomic, so two
 saves carrying the same fingerprint cannot both succeed. A fingerprint is a
 change detector, not authorization. Saving `enabled: false` needs no fingerprint,

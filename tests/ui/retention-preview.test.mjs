@@ -425,6 +425,45 @@ test("preview failure still allows disabling and blocks only enabled saves", asy
   assert.equal(disabling.saved(), 1);
 });
 
+test("a busy preview (429) is a failed preview: Retry is offered and disabling still works", async () => {
+  const busy = Object.assign(new Error("Another retention preview is running. Retry shortly."), {
+    status: 429,
+  });
+  reset(busy);
+  const enabling = await open({ enabled: true });
+  await enabling.done;
+  assert.match(enabling.dialog.body.innerHTML, /The preview could not be loaded\./);
+  assert.match(enabling.dialog.body.innerHTML, /data-retention-retry/);
+  assert.equal(enabling.dialog.submit.disabled, true);
+  await assert.rejects(enabling.dialog.options.onSubmit(), /The preview could not be loaded\./);
+  assert.deepEqual(globalThis.previewRequests, []);
+
+  // Retrying once the other preview has finished loads the preview normally.
+  globalThis.previewResponses = [preview({ fingerprint: "after-busy" })];
+  enabling.dialog.listeners.click({
+    target: { closest: selector => (selector === "[data-retention-retry]" ? {} : null) },
+  });
+  await new Promise(resolve => setTimeout(resolve, 0));
+  assert.equal(enabling.dialog.submit.disabled, false);
+  assert.doesNotMatch(enabling.dialog.body.innerHTML, /could not be loaded/);
+
+  reset(busy);
+  const disabling = await open({
+    enabled: false,
+    retentionDays: 30,
+    existingMessage: "Retained indefinitely.",
+  });
+  await disabling.done;
+  assert.match(disabling.dialog.body.innerHTML, /data-retention-retry/);
+  assert.equal(disabling.dialog.submit.disabled, false);
+  await disabling.dialog.options.onSubmit();
+  assert.deepEqual(globalThis.previewRequests, [{
+    path: "/settings/retention",
+    options: { method: "PUT", body: { enabled: false, retention_days: 30 } },
+  }]);
+  assert.equal(disabling.saved(), 1);
+});
+
 test("escapes all preview values", async () => {
   const hostile = "<img src=x onerror=alert(1)>";
   const html = module.renderRetentionPreview(preview({

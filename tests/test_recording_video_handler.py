@@ -1166,7 +1166,11 @@ async def test_retention_removes_every_piped_bundle_component(tmp_path):
         ThumbnailCache(tmp_path / "cache"),
         active_paths=harness.recorder.active_file_paths,
     )
-    await retention.set_policy(enabled=True, retention_days=30)
+    await retention.set_policy(
+        enabled=True,
+        retention_days=30,
+        expected_fingerprint=await retention.policy_fingerprint(enabled=True, retention_days=30),
+    )
     # The bundle is minutes old, so expiry is observed from 40 days in the future.
     await retention.run_once(now=datetime.now(tz=timezone.utc) + timedelta(days=40))
 

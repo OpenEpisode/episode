@@ -26,7 +26,11 @@ from episode.api.schemas import (
     SystemStatusResponse,
 )
 from episode.installation import get_external_episode_url, set_external_episode_url
-from episode.retention import StaleRetentionPreviewError
+from episode.retention import (
+    RetentionPreviewBusyError,
+    RetentionPreviewRequiredError,
+    StaleRetentionPreviewError,
+)
 
 _SENSITIVE_KEY = re.compile(
     r"(^|[_-])(password|passwd|secret|api[_-]?key|authorization|cookie|credentials?|private[_-]?key)([_-]|$)",
@@ -39,6 +43,8 @@ _RETENTION_NOTICE = (
     "stored copies are not managed by Episode."
 )
 
+_RETENTION_PREVIEW_BUSY = "Another retention preview is running. Retry shortly."
+_PREVIEW_RETRY_AFTER = "2"
 _RETENTION_PREVIEW_REQUIRED = "Review the retention preview before confirming."
 _RETENTION_PREVIEW_STALE = (
     "The retention policy changed after this preview. Review the new preview before confirming."
@@ -234,6 +240,9 @@ def system_router(context: ApiContext) -> APIRouter:
     @router.get(
         "/api/v1/settings/retention/preview",
         response_model=RetentionPreviewResponse,
+        responses={
+            429: {"model": ApiErrorResponse, "description": "Another retention preview is running"},
+        },
     )
     async def retention_preview(
         enabled: bool = Query(description="Whether automatic deletion would be enabled."),
@@ -244,7 +253,14 @@ def system_router(context: ApiContext) -> APIRouter:
         """Read-only estimate of what confirming the proposed policy would delete."""
         if not context.retention:
             raise HTTPException(503, "Retention service is unavailable")
-        preview = await context.retention.preview(enabled=enabled, retention_days=retention_days)
+        try:
+            preview = await context.retention.preview(
+                enabled=enabled, retention_days=retention_days
+            )
+        except RetentionPreviewBusyError:
+            raise HTTPException(
+                429, _RETENTION_PREVIEW_BUSY, headers={"Retry-After": _PREVIEW_RETRY_AFTER}
+            ) from None
         current = preview.current
         return {
             "current": {
@@ -275,21 +291,21 @@ def system_router(context: ApiContext) -> APIRouter:
         "/api/v1/settings/retention",
         response_model=RetentionSettingsResponse,
         responses={
+            409: {"model": ApiErrorResponse, "description": "Retention preview is stale"},
             428: {"model": ApiErrorResponse, "description": "Retention preview required"},
         },
     )
     async def update_retention_settings(request: RetentionSettingsUpdate):
         if not context.retention:
             raise HTTPException(503, "Retention service is unavailable")
-        if request.enabled and request.preview_fingerprint is None:
-            # Every enabled save runs cleanup at once; disabling only stops deletion.
-            raise HTTPException(428, _RETENTION_PREVIEW_REQUIRED)
         try:
             await context.retention.set_policy(
                 enabled=request.enabled,
                 retention_days=request.retention_days,
                 expected_fingerprint=request.preview_fingerprint,
             )
+        except RetentionPreviewRequiredError:
+            raise HTTPException(428, _RETENTION_PREVIEW_REQUIRED) from None
         except StaleRetentionPreviewError:
             raise HTTPException(409, _RETENTION_PREVIEW_STALE) from None
         status = context.retention.status()

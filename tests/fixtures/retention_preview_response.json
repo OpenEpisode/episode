@@ -23,7 +23,7 @@
     "retention_days": 30
   },
   "deletes_on_confirm": true,
-  "fingerprint": "fa2f9ef8f45c99e4",
+  "fingerprint": "08585b6736d68d0c",
   "last_run": null,
   "newly_eligible": {
     "examined_rows": 4,
