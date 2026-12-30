@@ -125,16 +125,20 @@ globalThis.systemResponses = {
     confirmed_at: null,
     notice: "Retention requirements vary by jurisdiction and use case.",
   },
-  // The golden API response, counted "now" so the preview is not stale at confirmation.
-  "/settings/retention/preview?enabled=true&retention_days=15": {
-    ...JSON.parse(
+  // The golden API response for this request (15 days), counted "now" so it is not stale.
+  "/settings/retention/preview?enabled=true&retention_days=15": await (async () => {
+    const golden = JSON.parse(
       await readFile(
         new URL("../fixtures/retention_preview_response.json", import.meta.url),
         "utf8",
       ),
-    ),
-    computed_at: new Date().toISOString(),
-  },
+    );
+    return {
+      ...golden,
+      proposed: { ...golden.proposed, retention_days: 15 },
+      computed_at: new Date().toISOString(),
+    };
+  })(),
   "/settings/episode": {
     quiescent_grace_seconds: 5,
     default_quiescent_grace_seconds: 5,
@@ -270,7 +274,7 @@ test("System separates overview, recording, and storage concerns", async () => {
     dialog.options.content,
     /OpenEpisode will automatically and permanently delete managed visual Evidence older than 15 days\./,
   );
-  assert.match(dialog.body.innerHTML, /Current: 30 days\. Proposed: 7 days\./);
+  assert.match(dialog.body.innerHTML, /Current: 30 days\. Proposed: 15 days\./);
   assert.equal(dialog.submit.disabled, false);
   await dialog.options.onSubmit();
 

@@ -287,7 +287,7 @@ test("409 refreshes and needs a second confirm", async () => {
   reset(preview({ fingerprint: "old" }), preview({ fingerprint: "new" }));
   const { done, dialog, saved } = await open();
   await done;
-  globalThis.previewPutFailures.push(new Error(POLICY_CHANGED));
+  globalThis.previewPutFailures.push(Object.assign(new Error(POLICY_CHANGED), { status: 409 }));
 
   await dialog.options.onSubmit();
 
@@ -301,6 +301,52 @@ test("409 refreshes and needs a second confirm", async () => {
 
   assert.equal(globalThis.previewRequests.length, 2);
   assert.equal(globalThis.previewRequests[1].options.body.preview_fingerprint, "new");
+  assert.equal(saved(), 1);
+});
+
+test("a 409 refreshes whatever its message says", async () => {
+  reset(preview({ fingerprint: "old" }), preview({ fingerprint: "new" }));
+  const { done, dialog, saved } = await open();
+  await done;
+  globalThis.previewPutFailures.push(
+    Object.assign(new Error("Some reworded conflict message"), { status: 409 }),
+  );
+
+  await dialog.options.onSubmit();
+
+  assert.equal(globalThis.previewRequests.length, 1);
+  assert.equal(globalThis.previewFetches.length, 2);
+  assert.equal(saved(), 0);
+  assert.ok(dialog.body.innerHTML.includes(POLICY_CHANGED));
+
+  await dialog.options.onSubmit();
+
+  assert.equal(globalThis.previewRequests[1].options.body.preview_fingerprint, "new");
+  assert.equal(saved(), 1);
+});
+
+test("a failure with the conflict wording but another status is not a refresh", async () => {
+  reset(preview());
+  const { done, dialog } = await open();
+  await done;
+  globalThis.previewPutFailures.push(Object.assign(new Error(POLICY_CHANGED), { status: 500 }));
+
+  await assert.rejects(dialog.options.onSubmit(), /changed after this preview/);
+
+  assert.equal(globalThis.previewFetches.length, 1);
+});
+
+test("a browser clock ahead of the server does not make a fresh preview stale", async () => {
+  // The server counted an hour "ago" by the browser's clock; staleness is measured from load.
+  reset(preview({ computed_at: "2026-08-25T11:00:00Z", fingerprint: "fresh" }));
+  const { done, dialog, saved } = await open({ now: () => NOW });
+  await done;
+
+  await dialog.options.onSubmit();
+
+  assert.equal(globalThis.previewFetches.length, 1);
+  assert.equal(globalThis.previewRequests.length, 1);
+  assert.equal(globalThis.previewRequests[0].options.body.preview_fingerprint, "fresh");
   assert.equal(saved(), 1);
 });
 

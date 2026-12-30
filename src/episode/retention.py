@@ -243,8 +243,10 @@ class RetentionService:
             confirmed_at=datetime.now(tz=timezone.utc),
         )
         async with self._policy_lock:
+            # Disabling only stops deletion, so a fingerprint sent with it is never checked.
             if (
-                expected_fingerprint is not None
+                enabled
+                and expected_fingerprint is not None
                 and await self.policy_fingerprint() != expected_fingerprint
             ):
                 raise StaleRetentionPreviewError

@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sqlite3
+import threading
 import time
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,7 @@ from episode.domain.models import (
     IngestionReceipt,
 )
 from episode.retention import RETENTION_POLICY_SETTING, RetentionPolicy, RetentionService
+from episode.storage import repository as repository_module
 from episode.storage.repository import Repository, count_retention_impact
 
 NOW = datetime(2026, 8, 25, 12, 0, tzinfo=timezone.utc)
@@ -295,6 +297,48 @@ async def test_bytes_exclude_shared_unknown_and_mismatched_bundles(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_bundle_directory_checks_run_in_one_worker_thread(tmp_path, monkeypatch):
+    """Resolving paths is blocking filesystem work; it must not run on the event loop."""
+    repository = await _repository(tmp_path)
+    try:
+        await _episode(repository, "closed")
+        for name in ("one", "two"):
+            bundle = tmp_path / "episodes" / "closed" / "recordings" / name
+            bundle.mkdir(parents=True)
+            (bundle / "index.m3u8").write_bytes(b"#EXTM3U")
+            await repository.create_evidence(
+                Evidence(
+                    id=name,
+                    device_id="camera",
+                    area_id="driveway",
+                    timestamp=_age(40),
+                    evidence_type="recording",
+                    file_path=str(bundle / "index.m3u8"),
+                    mime_type="application/vnd.apple.mpegurl",
+                    episode_id="closed",
+                    metadata={"format": "hls-fmp4", "bundle_bytes": 10},
+                )
+            )
+        real = repository_module._bundle_directories_match
+        threads = []
+
+        def recording(*args, **kwargs):
+            threads.append(threading.get_ident())
+            return real(*args, **kwargs)
+
+        monkeypatch.setattr(repository_module, "_bundle_directories_match", recording)
+        loop_thread = threading.get_ident()
+
+        impact = await _impact(repository, tmp_path)
+
+        assert impact.known_bytes == 20 and impact.mismatched_bundle_items == 0
+        assert len(threads) == 1  # every candidate is checked in a single worker call
+        assert threads[0] != loop_thread
+    finally:
+        await repository.close()
+
+
+@pytest.mark.asyncio
 async def test_pictures_and_picture_bytes_are_counted(tmp_path):
     repository = await _repository(tmp_path)
     try:
@@ -505,6 +549,25 @@ async def test_preview_is_read_only(tmp_path):
         await repository.close()
 
 
+def _track_connections(monkeypatch):
+    """Record every connection the preview opens so tests can check it was closed."""
+    opened = []
+    real_connect = retention_module.aiosqlite.connect
+
+    async def tracking(*args, **kwargs):
+        connection = await real_connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(retention_module.aiosqlite, "connect", tracking)
+    return opened
+
+
+async def _assert_closed(connection):
+    with pytest.raises(ValueError):
+        await connection.execute("SELECT 1")
+
+
 @pytest.mark.asyncio
 async def test_slow_preview_never_blocks_or_interrupts_repository_writes(tmp_path, monkeypatch):
     repository = await _repository(tmp_path)
@@ -512,7 +575,8 @@ async def test_slow_preview_never_blocks_or_interrupts_repository_writes(tmp_pat
         await _episode(repository, "closed")
         await _store_policy(repository)
         service = _service(repository, tmp_path)
-        monkeypatch.setattr(retention_module, "PREVIEW_TIME_BUDGET_SECONDS", 0.5)
+        monkeypatch.setattr(retention_module, "PREVIEW_TIME_BUDGET_SECONDS", 1.0)
+        opened = _track_connections(monkeypatch)
         real_count = retention_module.count_retention_impact
 
         async def slow_count(conn, **kwargs):
@@ -526,22 +590,56 @@ async def test_slow_preview_never_blocks_or_interrupts_repository_writes(tmp_pat
 
         monkeypatch.setattr(retention_module, "count_retention_impact", slow_count)
 
+        async def timed(awaitable):
+            result = await awaitable
+            return result, time.monotonic()
+
         async def writes():
-            started = time.monotonic()
             for index in range(20):
                 await _snapshot(repository, tmp_path, f"live-{index}", days=1)
-            return time.monotonic() - started
 
-        preview, elapsed = await asyncio.gather(
-            service.preview(enabled=True, retention_days=7, now=NOW), writes()
+        # Relative ordering instead of a wall-clock bound: if the preview stalled the main
+        # connection, the writes could only finish after the preview did.
+        (preview, preview_done), (_, writes_done) = await asyncio.gather(
+            timed(service.preview(enabled=True, retention_days=7, now=NOW)), timed(writes())
         )
 
-        assert elapsed < 1.0
+        assert writes_done < preview_done
         assert preview.result_state == "unavailable"
         assert preview.newly_eligible is None and preview.already_eligible is None
         assert preview.fingerprint
         rows = await repository._conn.execute_fetchall("SELECT COUNT(*) FROM evidence")
         assert rows[0][0] == 20
+        # Timing out is not a reason to leak the preview connection.
+        assert len(opened) == 1
+        await _assert_closed(opened[0])
+    finally:
+        await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_preview_connection_is_closed_when_the_preview_is_cancelled(tmp_path, monkeypatch):
+    repository = await _repository(tmp_path)
+    try:
+        await _store_policy(repository)
+        service = _service(repository, tmp_path)
+        opened = _track_connections(monkeypatch)
+        counting = asyncio.Event()
+
+        async def hang(conn, **kwargs):
+            counting.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(retention_module, "count_retention_impact", hang)
+        task = asyncio.create_task(service.preview(enabled=True, retention_days=7, now=NOW))
+        await asyncio.wait_for(counting.wait(), timeout=10)
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(opened) == 1
+        await _assert_closed(opened[0])
     finally:
         await repository.close()
 
@@ -997,6 +1095,29 @@ async def test_disable_needs_no_fingerprint(tmp_path):
         assert response.status_code == 200
         assert response.json()["policy_state"] == "disabled"
         assert path.exists() and await _expirations(repository) == 0
+    finally:
+        await repository.close()
+
+
+@pytest.mark.asyncio
+async def test_disable_ignores_a_stale_or_unknown_fingerprint(tmp_path):
+    repository = await _repository(tmp_path)
+    try:
+        await _store_policy(repository, days=30)
+        async with _client(repository, tmp_path) as (client, _):
+            response = await client.put(
+                SETTINGS_URL,
+                json={
+                    "enabled": False,
+                    "retention_days": 30,
+                    "preview_fingerprint": "not-the-current-fingerprint",
+                },
+            )
+
+        assert response.status_code == 200
+        assert response.json()["policy_state"] == "disabled"
+        stored = json.loads(await repository.get_system_setting(RETENTION_POLICY_SETTING))
+        assert stored["enabled"] is False
     finally:
         await repository.close()
 

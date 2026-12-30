@@ -6,8 +6,9 @@ import { fmtBytes, fmtShort } from "./format.js";
 const STALE_AFTER_MS = 5 * 60 * 1000;
 const REFRESHED = "This count was refreshed. Review it and confirm again.";
 const PREVIEW_FAILED = "The preview could not be loaded.";
-// The API's wording for a fingerprint that no longer matches the stored policy.
+// A save refused with 409 means the stored policy no longer matches the previewed one.
 const POLICY_CHANGED = "The retention policy changed after this preview. Review the new preview before confirming.";
+const CONFLICT = 409;
 
 /** Policy notices shared by System → Storage and the confirmation dialog. */
 export function renderRetentionNotices(policy) {
@@ -133,6 +134,9 @@ export function openRetentionConfirm({
 }) {
   const intro = `<p class="dialog-message">${escHtml(existingMessage)}</p>`;
   let preview = null;
+  // When this browser received the preview. Staleness is measured on one clock (ours), so a
+  // browser clock that disagrees with the server's cannot make a fresh count look stale.
+  let loadedAt = 0;
   let failed = false;
   let notice = "";
   let token = 0;
@@ -144,7 +148,7 @@ export function openRetentionConfirm({
     danger: true,
     onSubmit: async () => {
       if (enabled && (failed || !preview)) throw new Error(PREVIEW_FAILED);
-      if (enabled && now() - Date.parse(preview.computed_at) > STALE_AFTER_MS) {
+      if (enabled && now() - loadedAt > STALE_AFTER_MS) {
         notice = REFRESHED;
         await load();
         submit.disabled = failed && enabled;
@@ -160,7 +164,7 @@ export function openRetentionConfirm({
           },
         });
       } catch (error) {
-        if (error.message !== POLICY_CHANGED) throw error;
+        if (error.status !== CONFLICT) throw error;
         notice = POLICY_CHANGED;
         await load();
         submit.disabled = failed && enabled;
@@ -196,6 +200,7 @@ export function openRetentionConfirm({
     if (current !== token) return;
     failed = result === null;
     preview = result;
+    loadedAt = now();
     if (failed) {
       show(
         `<div class="retention-preview-state"><p class="notice notice-warning">${PREVIEW_FAILED}</p><button type="button" class="button button-ghost" data-retention-retry>Retry</button></div>`,

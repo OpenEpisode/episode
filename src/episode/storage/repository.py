@@ -229,6 +229,21 @@ async def count_retention_impact(
     evidence_rows = evidence_rows[:max_rows]
     examined = len(evidence_rows) + (1 if partial else 0)
 
+    # Path resolution is blocking filesystem work: check every candidate bundle in one worker
+    # call instead of once per row on the event loop.
+    bundle_candidates = [
+        (episode_id, evidence_id, file_path)
+        for evidence_id, episode_id, _, file_path, _, fmt, _, is_shared in map(tuple, evidence_rows)
+        if fmt == "hls-fmp4" and not is_shared
+    ]
+    bundle_matches: dict[str, bool] = {}
+    if bundle_candidates:
+        results = await asyncio.to_thread(_bundle_directories_match, data_dir, bundle_candidates)
+        bundle_matches = {
+            evidence_id: matched
+            for (_, evidence_id, _), matched in zip(bundle_candidates, results, strict=True)
+        }
+
     items = unassigned = incomplete = known_bytes = 0
     unknown = shared_items = mismatched = 0
     for row in evidence_rows:
@@ -248,9 +263,7 @@ async def count_retention_impact(
         if is_shared:
             shared_items += 1
             continue
-        if fmt == "hls-fmp4" and not _bundle_directory_matches(
-            Path(data_dir), episode_id, evidence_id, file_path
-        ):
+        if fmt == "hls-fmp4" and not bundle_matches[evidence_id]:
             mismatched += 1
             continue
         size = byte_size if byte_size and byte_size > 0 else artifact_bytes
@@ -352,6 +365,17 @@ def _bundle_directory_matches(
         return False
     expected = Path(data_dir, "episodes", episode_id, "recordings", evidence_id).resolve()
     return Path(file_path).parent.resolve() == expected
+
+
+def _bundle_directories_match(
+    data_dir: str | Path, candidates: Sequence[tuple[str | None, str, str]]
+) -> list[bool]:
+    """``_bundle_directory_matches`` for ``(episode_id, evidence_id, file_path)`` candidates."""
+    root = Path(data_dir)
+    return [
+        _bundle_directory_matches(root, episode_id, evidence_id, file_path)
+        for episode_id, evidence_id, file_path in candidates
+    ]
 
 
 class Repository:
