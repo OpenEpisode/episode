@@ -1,9 +1,8 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { moduleUrl, openDialogStub, retentionPreviewModuleUrl } from "./retention-harness.mjs";
 
-const moduleUrl = source =>
-  "data:text/javascript;base64," + Buffer.from(source).toString("base64");
 const source = await readFile(
   new URL("../../src/episode/ui/onboarding.js", import.meta.url),
   "utf8",
@@ -23,7 +22,7 @@ const componentsUrl = moduleUrl(`
   export function pageHeader(value) { return "<header><h2>" + value.title + "</h2></header>"; }
 `);
 const dialogsUrl = moduleUrl(`
-  export function confirmDialog(options) { globalThis.onboardingConfirmation = options; }
+  ${openDialogStub("onboardingDialog")}
   export function closeDialog() { globalThis.onboardingDialogCloses += 1; }
   export function notify(message) { globalThis.onboardingNotification = message; }
 `);
@@ -31,6 +30,7 @@ const inventoryUrl = moduleUrl(`
   export function openAreaEditor() {}
   export function openDeviceEditor() {}
 `);
+const retentionPreviewUrl = await retentionPreviewModuleUrl({ apiUrl, dialogsUrl });
 const retentionUrl = moduleUrl(`
   export async function refreshRetentionPolicy() { globalThis.retentionRefreshes += 1; }
 `);
@@ -53,6 +53,25 @@ globalThis.onboardingResponses = {
     retention_days: 30,
     policy_state: "unconfirmed",
   },
+  "/settings/retention/preview?enabled=true&retention_days=30": {
+    current: {
+      enabled: true,
+      retention_days: 30,
+      policy_state: "unconfirmed",
+      confirmed_at: null,
+    },
+    proposed: { enabled: true, retention_days: 30 },
+    consequence: "unchanged",
+    deletes_on_confirm: true,
+    already_eligible: null,
+    newly_eligible: null,
+    result_state: "unavailable",
+    fingerprint: "abc123",
+    computed_at: new Date().toISOString(),
+    warnings: [],
+    next_cleanup_at: null,
+    last_run: null,
+  },
 };
 
 const module = await import(moduleUrl(
@@ -62,6 +81,7 @@ const module = await import(moduleUrl(
     .replace('"./dialogs.js"', JSON.stringify(dialogsUrl))
     .replace('"./inventory.js"', JSON.stringify(inventoryUrl))
     .replace('"./retention-policy.js"', JSON.stringify(retentionUrl))
+    .replace('"./retention-preview.js"', JSON.stringify(retentionPreviewUrl))
     .replace('"./view.js"', JSON.stringify(viewUrl)),
 ));
 
@@ -73,13 +93,19 @@ test("unconfirmed retention keeps first-run setup open", async () => {
 });
 
 test("confirming the default records the policy and completes setup", async () => {
-  globalThis.window.confirmDefaultRetention(30);
-  assert.match(globalThis.onboardingConfirmation.message, /permanently delete/);
-  await globalThis.onboardingConfirmation.onConfirm();
+  await globalThis.window.confirmDefaultRetention(30);
+  const dialog = globalThis.onboardingDialog;
+  assert.match(dialog.options.content, /permanently delete/);
+  assert.match(dialog.options.content, /Exported and externally stored copies are not covered\./);
+  assert.match(dialog.body.innerHTML, /Retention policy not yet confirmed/);
+  await dialog.options.onSubmit();
 
   assert.deepEqual(globalThis.onboardingRequests, [{
     path: "/settings/retention",
-    options: { method: "PUT", body: { enabled: true, retention_days: 30 } },
+    options: {
+      method: "PUT",
+      body: { enabled: true, retention_days: 30, preview_fingerprint: "abc123" },
+    },
   }]);
   assert.equal(globalThis.onboardingNotification, "Visual Evidence retention confirmed");
   assert.equal(globalThis.onboardingDialogCloses, 1);

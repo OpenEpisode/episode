@@ -21,15 +21,20 @@ async function errorMessage(response) {
   return message;
 }
 
+/** An Error carrying the stable API message and the HTTP status of a failed response. */
+async function requestError(response) {
+  return Object.assign(new Error(await errorMessage(response)), { status: response.status });
+}
+
 export async function api(path) {
   const response = await fetch(API + path);
-  if (!response.ok) throw new Error(await errorMessage(response));
+  if (!response.ok) throw await requestError(response);
   return escapeApiData(await response.json());
 }
 
 export async function apiBlob(path) {
   const response = await fetch(API + path);
-  if (!response.ok) throw new Error(await errorMessage(response));
+  if (!response.ok) throw await requestError(response);
   return response.blob();
 }
 
@@ -51,9 +56,7 @@ export async function apiRequest(path, { method = "GET", body } = {}) {
     headers: body === undefined ? undefined : { "Content-Type": "application/json" },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  if (!response.ok) {
-    throw new Error(await errorMessage(response));
-  }
+  if (!response.ok) throw await requestError(response);
   if (response.status === 204) return null;
   return escapeApiData(await response.json());
 }

@@ -6,7 +6,9 @@ import logging
 import os
 import sqlite3
 from collections.abc import Collection, Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import aiosqlite
 
@@ -92,6 +94,28 @@ LEFT JOIN evidence_expirations x ON x.evidence_id = e.id
 
 #: Episode states whose Evidence may enter the post-closure retention lifecycle.
 _SEALED_STATES = (EpisodeState.CLOSED.value, EpisodeState.ARCHIVED.value)
+_SEALED_SQL = ", ".join(f"'{state}'" for state in _SEALED_STATES)
+
+# Cleanup's candidate queries and the retention impact preview share these fragments, so
+# what the preview counts is by construction what cleanup lists. Aliases: ``e`` evidence,
+# ``x`` evidence_expirations, ``ev`` events, ``ep`` episodes.
+_VISUAL_EVIDENCE_ELIGIBLE_SQL = (
+    "x.evidence_id IS NULL "
+    f"AND (e.episode_id IS NULL OR ep.state IN ({_SEALED_SQL})) "
+    "AND (e.mime_type LIKE 'image/%' OR e.mime_type LIKE 'video/%' "
+    "OR e.evidence_type IN ('recording', 'incomplete_recording'))"
+)
+#: An Event payload holding a usable embedded picture, whatever its Episode.
+_EMBEDDED_PICTURE_PAYLOAD_SQL = (
+    "ev.raw_payload_path IS NOT NULL AND ev.raw_payload_path != '' "
+    "AND CASE WHEN json_valid(ev.metadata) "
+    "THEN json_type(ev.metadata, '$.embedded_picture.byte_size') END = 'integer' "
+    "AND CASE WHEN json_valid(ev.metadata) "
+    "THEN json_extract(ev.metadata, '$.embedded_picture.byte_size') END > 0"
+)
+_EMBEDDED_PICTURE_ELIGIBLE_SQL = (
+    f"{_EMBEDDED_PICTURE_PAYLOAD_SQL} AND (ev.episode_id IS NULL OR ep.state IN ({_SEALED_SQL}))"
+)
 
 
 def _utc_iso(dt: datetime | None) -> str | None:
@@ -99,6 +123,259 @@ def _utc_iso(dt: datetime | None) -> str | None:
         return None
     normalized = dt.astimezone(timezone.utc) if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
     return normalized.isoformat(timespec="microseconds")
+
+
+@dataclass(frozen=True)
+class RetentionImpact:
+    """Bounded counts of visual material one retention cutoff makes eligible.
+
+    Counts only; it carries no path or identifier. ``known_bytes`` and ``picture_bytes`` are
+    lower bounds: shared files, items without a recorded size and recordings whose bundle
+    directory would not be removed are reported separately instead of being summed.
+    """
+
+    items: int = 0
+    unassigned_items: int = 0
+    incomplete_recordings: int = 0
+    pictures: int = 0
+    picture_bytes: int = 0
+    known_bytes: int = 0
+    unknown_size_items: int = 0
+    shared_file_items: int = 0
+    mismatched_bundle_items: int = 0
+    protected_items: int = 0
+    protected_partial: bool = False
+    examined_rows: int = 0
+    partial: bool = False
+
+
+# Live references of artifacts listed in ``links(cid, aid)``: one row per distinct referrer.
+# It mirrors ``Repository.artifact_has_live_reference``; an artifact is shared when more than
+# one referrer (including the candidate itself) holds it.
+_SHARED_REFERENCES_SQL = """
+refs AS (
+    SELECT e.artifact_id AS aid, 'E:' || e.id AS referrer
+    FROM evidence e
+    LEFT JOIN evidence_expirations x ON x.evidence_id = e.id
+    WHERE e.artifact_id IN (SELECT aid FROM links) AND x.evidence_id IS NULL
+    UNION
+    SELECT r.artifact_id, 'E:' || e.id
+    FROM ingestion_receipts r
+    JOIN evidence e ON e.id = r.evidence_id
+    LEFT JOIN evidence_expirations x ON x.evidence_id = e.id
+    WHERE r.artifact_id IN (SELECT aid FROM links) AND x.evidence_id IS NULL
+    UNION
+    SELECT r.artifact_id, 'V:' || linked.id
+    FROM ingestion_receipts r
+    JOIN events linked ON linked.id = r.event_id
+    WHERE r.artifact_id IN (SELECT aid FROM links) AND linked.raw_payload_path IS NOT NULL
+),
+shared AS (SELECT aid, COUNT(*) AS holders FROM refs GROUP BY aid)
+"""
+
+_WINDOW_SQL = "{alias}.timestamp < :newer AND (:older IS NULL OR {alias}.timestamp >= :older)"
+
+
+async def count_retention_impact(
+    conn: aiosqlite.Connection,
+    *,
+    newer_cutoff: datetime,
+    older_cutoff: datetime | None,
+    max_rows: int,
+    data_dir: str,
+) -> RetentionImpact:
+    """Count what retention would delete for ``timestamp < newer_cutoff``.
+
+    With ``older_cutoff`` the count is restricted to ``timestamp >= older_cutoff``. Eligibility
+    is cleanup's own (the shared SQL fragments above); the per-item delete-time rechecks still
+    apply when cleanup runs. Read-only, set-based, and bounded: at most ``max_rows + 1``
+    candidate rows are read in total, so the result is flagged ``partial`` rather than
+    scanning a large archive. Works on any connection, including a read-only one.
+    """
+    if max_rows < 1:
+        raise ValueError("max_rows must be at least 1")
+    window = {"newer": _utc_iso(newer_cutoff), "older": _utc_iso(older_cutoff)}
+
+    evidence_rows = await conn.execute_fetchall(
+        f"""WITH cand AS (
+                SELECT e.id AS id, e.episode_id AS episode_id, e.evidence_type AS evidence_type,
+                       e.file_path AS file_path, e.byte_size AS byte_size,
+                       CASE WHEN json_valid(e.metadata)
+                            THEN json_extract(e.metadata, '$.format') END AS format
+                FROM evidence e
+                LEFT JOIN evidence_expirations x ON x.evidence_id = e.id
+                LEFT JOIN episodes ep ON ep.id = e.episode_id
+                WHERE {_VISUAL_EVIDENCE_ELIGIBLE_SQL} AND {_WINDOW_SQL.format(alias="e")}
+                ORDER BY e.timestamp ASC, e.id ASC LIMIT :limit
+            ),
+            links AS (
+                SELECT e.id AS cid, e.artifact_id AS aid
+                FROM evidence e WHERE e.id IN (SELECT id FROM cand) AND e.artifact_id IS NOT NULL
+                UNION
+                SELECT r.evidence_id, r.artifact_id FROM ingestion_receipts r
+                WHERE r.evidence_id IN (SELECT id FROM cand) AND r.artifact_id IS NOT NULL
+            ),
+            {_SHARED_REFERENCES_SQL}
+            SELECT cand.id, cand.episode_id, cand.evidence_type, cand.file_path, cand.byte_size,
+                   cand.format,
+                   (SELECT COALESCE(SUM(a.byte_size), 0) FROM raw_artifacts a
+                    WHERE a.id IN (SELECT aid FROM links WHERE cid = cand.id)) AS artifact_bytes,
+                   EXISTS (SELECT 1 FROM links l JOIN shared s ON s.aid = l.aid
+                           WHERE l.cid = cand.id AND s.holders > 1) AS is_shared
+            FROM cand""",
+        {**window, "limit": max_rows + 1},
+    )
+    partial = len(evidence_rows) > max_rows
+    evidence_rows = evidence_rows[:max_rows]
+    examined = len(evidence_rows) + (1 if partial else 0)
+
+    # Path resolution is blocking filesystem work: check every candidate bundle in one worker
+    # call instead of once per row on the event loop.
+    bundle_candidates = [
+        (episode_id, evidence_id, file_path)
+        for evidence_id, episode_id, _, file_path, _, fmt, _, is_shared in map(tuple, evidence_rows)
+        if fmt == "hls-fmp4" and not is_shared
+    ]
+    bundle_matches: dict[str, bool] = {}
+    if bundle_candidates:
+        results = await asyncio.to_thread(_bundle_directories_match, data_dir, bundle_candidates)
+        bundle_matches = {
+            evidence_id: matched
+            for (_, evidence_id, _), matched in zip(bundle_candidates, results, strict=True)
+        }
+
+    items = unassigned = incomplete = known_bytes = 0
+    unknown = shared_items = mismatched = 0
+    for row in evidence_rows:
+        (
+            evidence_id,
+            episode_id,
+            evidence_type,
+            file_path,
+            byte_size,
+            fmt,
+            artifact_bytes,
+            is_shared,
+        ) = tuple(row)
+        items += 1
+        unassigned += 0 if episode_id else 1
+        incomplete += 1 if evidence_type == "incomplete_recording" else 0
+        if is_shared:
+            shared_items += 1
+            continue
+        if fmt == "hls-fmp4" and not bundle_matches[evidence_id]:
+            mismatched += 1
+            continue
+        size = byte_size if byte_size and byte_size > 0 else artifact_bytes
+        if size and size > 0:
+            known_bytes += size
+        else:
+            unknown += 1
+
+    pictures = picture_bytes = 0
+    picture_budget = max_rows + 1 - examined
+    if picture_budget > 0:
+        picture_rows = await conn.execute_fetchall(
+            f"""WITH cand AS (
+                    SELECT ev.id AS id, ev.episode_id AS episode_id,
+                           json_extract(ev.metadata, '$.embedded_picture.byte_size') AS size
+                    FROM events ev
+                    LEFT JOIN episodes ep ON ep.id = ev.episode_id
+                    WHERE {_EMBEDDED_PICTURE_ELIGIBLE_SQL} AND {_WINDOW_SQL.format(alias="ev")}
+                    ORDER BY ev.timestamp ASC, ev.id ASC LIMIT :limit
+                ),
+                links AS (
+                    SELECT r.event_id AS cid, r.artifact_id AS aid FROM ingestion_receipts r
+                    WHERE r.event_id IN (SELECT id FROM cand) AND r.artifact_id IS NOT NULL
+                ),
+                {_SHARED_REFERENCES_SQL}
+                SELECT cand.id, cand.episode_id, cand.size,
+                       EXISTS (SELECT 1 FROM links l JOIN shared s ON s.aid = l.aid
+                               WHERE l.cid = cand.id AND s.holders > 1) AS is_shared
+                FROM cand""",
+            {**window, "limit": picture_budget},
+        )
+        if len(picture_rows) >= picture_budget:
+            partial = True
+            examined += len(picture_rows)
+            picture_rows = picture_rows[: picture_budget - 1]
+        else:
+            examined += len(picture_rows)
+        for _, episode_id, size, is_shared in map(tuple, picture_rows):
+            pictures += 1
+            unassigned += 0 if episode_id else 1
+            if is_shared:
+                shared_items += 1
+            else:
+                picture_bytes += int(size)
+    elif not partial:
+        partial = True
+
+    protected_evidence = await conn.execute_fetchall(
+        f"""SELECT COUNT(*) FROM (
+                SELECT 1 FROM evidence e
+                LEFT JOIN evidence_expirations x ON x.evidence_id = e.id
+                LEFT JOIN episodes ep ON ep.id = e.episode_id
+                WHERE x.evidence_id IS NULL AND e.episode_id IS NOT NULL
+                  AND (ep.state IS NULL OR ep.state NOT IN ({_SEALED_SQL}))
+                  AND (e.mime_type LIKE 'image/%' OR e.mime_type LIKE 'video/%'
+                       OR e.evidence_type IN ('recording', 'incomplete_recording'))
+                  AND {_WINDOW_SQL.format(alias="e")}
+                LIMIT :limit)""",
+        {**window, "limit": max_rows + 1},
+    )
+    protected_pictures = await conn.execute_fetchall(
+        f"""SELECT COUNT(*) FROM (
+                SELECT 1 FROM events ev
+                LEFT JOIN episodes ep ON ep.id = ev.episode_id
+                WHERE {_EMBEDDED_PICTURE_PAYLOAD_SQL} AND ev.episode_id IS NOT NULL
+                  AND (ep.state IS NULL OR ep.state NOT IN ({_SEALED_SQL}))
+                  AND {_WINDOW_SQL.format(alias="ev")}
+                LIMIT :limit)""",
+        {**window, "limit": max_rows + 1},
+    )
+    protected_total = int(protected_evidence[0][0]) + int(protected_pictures[0][0])
+
+    return RetentionImpact(
+        items=items,
+        unassigned_items=unassigned,
+        incomplete_recordings=incomplete,
+        pictures=pictures,
+        picture_bytes=picture_bytes,
+        known_bytes=known_bytes,
+        unknown_size_items=unknown,
+        shared_file_items=shared_items,
+        mismatched_bundle_items=mismatched,
+        protected_items=min(protected_total, max_rows),
+        protected_partial=protected_total > max_rows,
+        examined_rows=examined,
+        partial=partial,
+    )
+
+
+def _bundle_directory_matches(
+    data_dir: Path, episode_id: str | None, evidence_id: str, file_path: str
+) -> bool:
+    """Whether cleanup would remove this recording's bundle directory with the Evidence.
+
+    Mirrors ``RetentionService._expire_evidence``: only a bundle that sits exactly at the
+    Episode's expected recording directory is removed as a directory.
+    """
+    if not (file_path and episode_id) or file_path.startswith("expired:"):
+        return False
+    expected = Path(data_dir, "episodes", episode_id, "recordings", evidence_id).resolve()
+    return Path(file_path).parent.resolve() == expected
+
+
+def _bundle_directories_match(
+    data_dir: str | Path, candidates: Sequence[tuple[str | None, str, str]]
+) -> list[bool]:
+    """``_bundle_directory_matches`` for ``(episode_id, evidence_id, file_path)`` candidates."""
+    root = Path(data_dir)
+    return [
+        _bundle_directory_matches(root, episode_id, evidence_id, file_path)
+        for episode_id, evidence_id, file_path in candidates
+    ]
 
 
 class Repository:
@@ -115,6 +392,10 @@ class Repository:
         self._delivery_provenance: ProvenanceStore | None = None
         self._delivery_lock = asyncio.Lock()
         self._bundles = EpisodeBundleProjector(self, self._data_dir)
+
+    @property
+    def db_path(self) -> str:
+        return self._db_path
 
     async def initialize(self):
         os.makedirs(os.path.dirname(self._db_path), exist_ok=True)
@@ -1063,15 +1344,11 @@ class Repository:
         rows = await self._conn.execute_fetchall(
             f"{_EVIDENCE_SELECT} "
             "LEFT JOIN episodes ep ON ep.id = e.episode_id "
-            "WHERE x.evidence_id IS NULL AND e.timestamp < ? "
-            "AND (e.episode_id IS NULL OR ep.state IN (?, ?)) "
-            "AND (e.mime_type LIKE 'image/%' OR e.mime_type LIKE 'video/%' "
-            "OR e.evidence_type IN ('recording', 'incomplete_recording')) "
+            f"WHERE {_VISUAL_EVIDENCE_ELIGIBLE_SQL} AND e.timestamp < ? "
             "AND (? IS NULL OR (e.timestamp, e.id) > (?, ?)) "
             "ORDER BY e.timestamp ASC, e.id ASC LIMIT ?",
             (
                 _utc_iso(cutoff),
-                *_SEALED_STATES,
                 _utc_iso(after[0]) if after else None,
                 _utc_iso(after[0]) if after else None,
                 after[1] if after else None,
@@ -1121,15 +1398,13 @@ class Repository:
         be returned forever.
         """
         rows = await self._conn.execute_fetchall(
-            """SELECT ev.id, ev.timestamp FROM events ev
+            f"""SELECT ev.id, ev.timestamp FROM events ev
                LEFT JOIN episodes ep ON ep.id = ev.episode_id
-               WHERE ev.raw_payload_path IS NOT NULL AND ev.timestamp < ?
-                 AND (ev.episode_id IS NULL OR ep.state IN (?, ?))
+               WHERE {_EMBEDDED_PICTURE_ELIGIBLE_SQL} AND ev.timestamp < ?
                  AND (? IS NULL OR (ev.timestamp, ev.id) > (?, ?))
                ORDER BY ev.timestamp ASC, ev.id ASC LIMIT ?""",
             (
                 _utc_iso(cutoff),
-                *_SEALED_STATES,
                 _utc_iso(after[0]) if after else None,
                 _utc_iso(after[0]) if after else None,
                 after[1] if after else None,

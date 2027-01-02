@@ -451,6 +451,63 @@ expired, and the next sweep continues from whatever remains.
 Retention consent, review before first deletion, and legal holds are separate
 decisions; this behavior does not change what is enabled or confirmed.
 
+### Previewing a retention change
+
+Before **System → Storage** or first-run setup saves an enabled policy, the
+confirmation dialog shows the existing confirmation sentence and policy notices,
+then a read-only preview below them. It states the current and proposed policy
+(`Current: 30 days (not yet confirmed). Proposed: 7 days.`), what the change does
+(shortening makes more material eligible, lengthening makes none and restores
+nothing, disabling stops deletion so storage grows until removal), and a bounded
+estimate of what **confirming will delete**:
+
+- *Already eligible and waiting for cleanup*: material older than the current
+  effective period that no sweep has removed yet. Every enabled save runs one
+  cleanup pass immediately, so confirming an unchanged or longer period can
+  still delete this backlog (recently closed Episodes, items an earlier sweep
+  skipped or failed, material missed while cleanup was degraded).
+- *Newly eligible*: material the proposed period adds.
+- Unassigned items, incomplete recordings, and embedded Event pictures are
+  counted and itemized; the total includes pictures.
+
+The preview is an estimate. Byte figures are lower bounds ("N or more"): they sum
+only recorded sizes of files that would actually be removed. Items without a
+recorded size, files shared with another live Evidence item or Event picture
+(removed only when every reference expires), and recordings whose bundle
+directory would not be removed are counted but reported separately, and
+time-lapse files are not counted. Very large archives are counted up to a
+bounded number of rows and labelled "at least" with a partial-count note; if the
+count does not finish within its time budget the dialog says the amount is
+unknown and you can still confirm. The preview runs on its own read-only
+database connection, so it does not stall or interrupt capture, and it reports
+counts only: no paths or identifiers. It also reports how many items in
+Episodes that are still open are protected (never deleted until the Episode
+closes), when the next hourly cleanup is due, and the outcome of the last one.
+
+The preview grants no deletion authority and changes nothing, including the
+confirmation time. Cleanup still rechecks every item when it deletes it, so an
+item that joined an open Episode after the preview is kept. Deleted items leave
+an expiry record; exported and externally stored copies are not covered.
+
+At most two previews count at once and identical ones share a single count. If
+a preview cannot get a slot within its time budget the API answers `429` with
+`Retry-After: 2` and the dialog shows the same retry state as any failed
+preview: Retry is offered, and disabling is still allowed.
+
+An enabled save must carry the fingerprint of the preview the operator reviewed
+for that same proposal (`preview_fingerprint` in the REST API); a preview of one
+period cannot confirm another. Without it the API answers `428` ("Review
+the retention preview before confirming."); if another operator changed the
+policy after the preview, or the saved period differs from the previewed one, it
+answers `409` ("The retention policy changed after
+this preview. Review the new preview before confirming."). Neither changes the
+policy or runs cleanup; the dialog refreshes and asks for a second confirmation,
+as it also does when a preview is more than five minutes old. Disabling
+automatic deletion never needs a preview, so it is never blocked, and if the
+preview cannot be loaded the dialog offers a retry and blocks only enabled
+saves. This check detects a changed policy; it is not authentication, which
+remains a separate security concern ([Security](SECURITY.md)).
+
 ### Storage size
 
 **System** shows how much space Episode data uses from a cache that a background

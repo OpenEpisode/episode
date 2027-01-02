@@ -510,7 +510,11 @@ async def test_retention_removes_complete_hls_bundle_and_keeps_tombstone(tmp_pat
         str(tmp_path),
         ThumbnailCache(tmp_path / "cache"),
     )
-    await retention.set_policy(enabled=True, retention_days=30)
+    await retention.set_policy(
+        enabled=True,
+        retention_days=30,
+        expected_fingerprint=await retention.policy_fingerprint(enabled=True, retention_days=30),
+    )
 
     assert not bundle.root.exists()
     retained = await repository.get_evidence(evidence.id)

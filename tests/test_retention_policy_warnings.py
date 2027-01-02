@@ -176,7 +176,13 @@ async def test_a_good_policy_clears_a_previous_unreadable_warning(tmp_path):
         await retention.get_policy()
         assert retention.status()["warnings"] == ["policy_unreadable"]
 
-        await retention.set_policy(enabled=True, retention_days=30)
+        await retention.set_policy(
+            enabled=True,
+            retention_days=30,
+            expected_fingerprint=await retention.policy_fingerprint(
+                enabled=True, retention_days=30
+            ),
+        )
 
         assert retention.status()["warnings"] == []
     finally:
