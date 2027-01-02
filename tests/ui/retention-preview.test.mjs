@@ -140,6 +140,120 @@ test("renders backlog and immediate deletion for an unchanged period", () => {
   assert.match(html, /Deletion starts as soon as you confirm\./);
 });
 
+const impactSentences = html => {
+  const sentences = html.split(/(?<=\.) /);
+  return {
+    includes: sentences.find(sentence => sentence.startsWith("Includes ")),
+    exclusions: sentences.find(sentence => /no recorded size|share files|time-lapse/.test(sentence)),
+    headline: sentences.find(sentence => sentence.startsWith("Confirming deletes")),
+  };
+};
+const render = (already, newly = {}, overrides = {}) =>
+  text(module.renderRetentionPreview(preview({
+    already_eligible: impact(already),
+    newly_eligible: impact(newly),
+    ...overrides,
+  })));
+
+test("pluralizes the headline total", () => {
+  assert.match(render({ items: 1 }), /Confirming deletes about 1 item \(/);
+  assert.match(render({ items: 2 }), /Confirming deletes about 2 items \(/);
+  assert.match(render({ pictures: 1 }, {}, { result_state: "partial" }), /Confirming deletes at least 1 item \(/);
+});
+
+test("renders the browser-test impact without unpluralized or zero counts", () => {
+  const html = render({ items: 1, unassigned_items: 1, known_bytes: 1000 }, {
+    items: 3,
+    known_bytes: 4700,
+    shared_file_items: 1,
+  });
+  const { headline, includes, exclusions } = impactSentences(html);
+  assert.equal(
+    headline,
+    "Confirming deletes about 4 items (5.6 KiB or more): 1 already eligible and waiting for cleanup, 3 newly eligible.",
+  );
+  assert.equal(includes, "Includes 1 without an Episode.");
+  assert.equal(
+    exclusions,
+    "1 item shares files that are removed only when every reference expires; time-lapse files are not counted.",
+  );
+  assert.doesNotMatch(html, /1 items|0 incomplete|0 event|0 items/);
+});
+
+test("omits the Includes sentence when every part is zero", () => {
+  const html = render({ items: 2 });
+  assert.equal(impactSentences(html).includes, undefined);
+  assert.doesNotMatch(html, /Includes/);
+  assert.match(html, /2 already eligible and waiting for cleanup, 0 newly eligible\./);
+});
+
+test("lists a single inclusion on its own", () => {
+  assert.equal(impactSentences(render({ items: 2, incomplete_recordings: 2 })).includes, "Includes 2 incomplete recordings.");
+  assert.equal(impactSentences(render({ pictures: 1 })).includes, "Includes 1 event picture.");
+});
+
+test("joins all three inclusions with matching singular and plural nouns", () => {
+  assert.equal(
+    impactSentences(render({ items: 3, unassigned_items: 1, incomplete_recordings: 2, pictures: 1 })).includes,
+    "Includes 1 without an Episode, 2 incomplete recordings and 1 event picture.",
+  );
+  assert.equal(
+    impactSentences(render({ items: 5, unassigned_items: 2, incomplete_recordings: 1, pictures: 2 })).includes,
+    "Includes 2 without an Episode, 1 incomplete recording and 2 event pictures.",
+  );
+});
+
+test("joins two inclusions with and", () => {
+  assert.equal(
+    impactSentences(render({ items: 3, unassigned_items: 2, incomplete_recordings: 1 })).includes,
+    "Includes 2 without an Episode and 1 incomplete recording.",
+  );
+});
+
+test("lists only the non-zero exclusions with verb agreement", () => {
+  const only = (already, newly) => impactSentences(render({ items: 5, ...already }, newly)).exclusions;
+  assert.equal(
+    only({ shared_file_items: 1 }),
+    "1 item shares files that are removed only when every reference expires; time-lapse files are not counted.",
+  );
+  assert.equal(
+    only({ unknown_size_items: 1 }),
+    "1 item has no recorded size; time-lapse files are not counted.",
+  );
+  assert.equal(
+    only({ unknown_size_items: 1 }, { mismatched_bundle_items: 1 }),
+    "2 items have no recorded size; time-lapse files are not counted.",
+  );
+  assert.equal(
+    only({ shared_file_items: 2 }),
+    "2 items share files that are removed only when every reference expires; time-lapse files are not counted.",
+  );
+  assert.equal(
+    only({ unknown_size_items: 2, shared_file_items: 2 }),
+    "2 items have no recorded size; 2 items share files that are removed only when every reference expires; time-lapse files are not counted.",
+  );
+  assert.equal(
+    only({ unknown_size_items: 1, shared_file_items: 1 }),
+    "1 item has no recorded size; 1 item shares files that are removed only when every reference expires; time-lapse files are not counted.",
+  );
+  assert.equal(only({}, {}), undefined);
+});
+
+test("never prints a zero count in the Includes or exclusion sentences", () => {
+  const variants = [
+    render({ items: 3, unassigned_items: 1 }),
+    render({ items: 3, pictures: 1, shared_file_items: 1 }),
+    render({ items: 3, incomplete_recordings: 1, unknown_size_items: 1 }),
+    render({ items: 3, unassigned_items: 1, incomplete_recordings: 1, pictures: 1 }, { unknown_size_items: 2 }),
+  ];
+  for (const html of variants) {
+    const { includes, exclusions } = impactSentences(html);
+    for (const sentence of [includes, exclusions].filter(Boolean)) {
+      assert.doesNotMatch(sentence, /(^|[^\d])0 /, sentence);
+    }
+  }
+});
+
 test("renders estimate, partial (at least), unavailable and zero states", () => {
   const estimate = text(module.renderRetentionPreview(preview({
     already_eligible: impact({ items: 2, pictures: 1, unassigned_items: 1, known_bytes: 200 }),
@@ -159,7 +273,7 @@ test("renders estimate, partial (at least), unavailable and zero states", () => 
   );
   assert.match(
     estimate,
-    /Includes 1 without an Episode, 1 incomplete recordings and 1 event pictures\./,
+    /Includes 1 without an Episode, 1 incomplete recording and 1 event picture\./,
   );
   assert.match(
     estimate,
@@ -520,12 +634,17 @@ test("renders the golden API fixture with matching numbers", () => {
     ),
     html,
   );
-  assert.ok(
-    html.includes(
-      `Includes ${already.unassigned_items + newly.unassigned_items} without an Episode, ` +
-        `${already.incomplete_recordings + newly.incomplete_recordings} incomplete recordings and ` +
-        `${already.pictures + newly.pictures} event pictures.`,
-    ),
-  );
+  const parts = [
+    [already.unassigned_items + newly.unassigned_items, "without an Episode"],
+    [already.incomplete_recordings + newly.incomplete_recordings, "incomplete recording"],
+    [already.pictures + newly.pictures, "event picture"],
+  ]
+    .filter(([count]) => count > 0)
+    .map(([count, noun]) =>
+      noun === "without an Episode" ? `${count} ${noun}` : `${count} ${noun}${count === 1 ? "" : "s"}`,
+    );
+  assert.deepEqual(parts, ["1 without an Episode", "1 event picture"]);
+  assert.ok(html.includes(`Includes ${parts.join(" and ")}.`), html);
+  assert.doesNotMatch(html, /no recorded size|time-lapse/);
   assert.ok(html.includes(`protected (${newly.protected_items} now)`));
 });

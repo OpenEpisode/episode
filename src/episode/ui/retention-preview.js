@@ -1,7 +1,7 @@
 import { api, apiRequest } from "./api.js";
 import { closeDialog, openDialog } from "./dialogs.js";
 import { escHtml } from "./dom.js";
-import { fmtBytes, fmtShort } from "./format.js";
+import { fmtBytes, fmtShort, plural } from "./format.js";
 
 const STALE_AFTER_MS = 5 * 60 * 1000;
 const REFRESHED = "This count was refreshed. Review it and confirm again.";
@@ -51,6 +51,9 @@ function consequenceText(preview) {
 
 const sum = (first, second, key) => num(first?.[key]) + num(second?.[key]);
 
+// "a", "a and b", "a, b and c".
+const joinList = parts => (parts.length > 1 ? `${parts.slice(0, -1).join(", ")} and ${parts.at(-1)}` : parts[0]);
+
 function impactText(preview) {
   if (preview.result_state === "unavailable") {
     return "The impact could not be calculated in time. You can still confirm, but the amount is unknown.";
@@ -67,12 +70,25 @@ function impactText(preview) {
   const bytes = fmtBytes(
     sum(already, newly, "known_bytes") + sum(already, newly, "picture_bytes"),
   );
-  let text = `Confirming deletes ${partial ? "at least" : "about"} ${total} items (${escHtml(bytes)} or more): ${alreadyCount} already eligible and waiting for cleanup, ${newlyCount} newly eligible.`;
-  text += ` Includes ${sum(already, newly, "unassigned_items")} without an Episode, ${sum(already, newly, "incomplete_recordings")} incomplete recordings and ${sum(already, newly, "pictures")} event pictures.`;
+  let text = `Confirming deletes ${partial ? "at least" : "about"} ${plural(total, "item")} (${escHtml(bytes)} or more): ${alreadyCount} already eligible and waiting for cleanup, ${newlyCount} newly eligible.`;
+  const unassigned = sum(already, newly, "unassigned_items");
+  const incomplete = sum(already, newly, "incomplete_recordings");
+  const pictures = sum(already, newly, "pictures");
+  const included = [
+    unassigned && `${unassigned} without an Episode`,
+    incomplete && plural(incomplete, "incomplete recording"),
+    pictures && plural(pictures, "event picture"),
+  ].filter(Boolean);
+  if (included.length) text += ` Includes ${joinList(included)}.`;
   const unknown = sum(already, newly, "unknown_size_items") + sum(already, newly, "mismatched_bundle_items");
   const shared = sum(already, newly, "shared_file_items");
   if (unknown || shared) {
-    text += ` ${unknown} items have no recorded size; ${shared} items share files that are removed only when every reference expires; time-lapse files are not counted.`;
+    const excluded = [
+      unknown && `${plural(unknown, "item")} ${unknown === 1 ? "has" : "have"} no recorded size`,
+      shared && `${plural(shared, "item")} ${shared === 1 ? "shares" : "share"} files that are removed only when every reference expires`,
+      "time-lapse files are not counted",
+    ].filter(Boolean);
+    text += ` ${excluded.join("; ")}.`;
   }
   if (partial) text += " This is a partial count; the archive was too large to count fully.";
   return `${text} ${counted}`;
